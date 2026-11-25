@@ -6816,6 +6816,10 @@ if (!BRIDGE_URL && !HOOK_NAME) {
 //   - `tools/call` while the bridge is down returns an in-band tool result
 //     with isError:true and actionable text — the model relays it; no
 //     protocol error, no banner.
+//   - A bridge whose port is open but slow (its start-up scan) is NOT down: some
+//     clients keep the first tool list they get for the whole session and ignore
+//     list_changed, so a `tools/list` is held for it (LIST_HOLD_MS) before the
+//     local catalog answers.
 //   - When the bridge comes back, the shim reconnects transparently and (if
 //     it ever served a locally-answered tools/list) emits
 //     notifications/tools/list_changed so the client refreshes its catalog
@@ -6877,6 +6881,7 @@ async function runStdioBridge(httpUrl) {
   //                   to be us does that. Refuse outright.
   //   'unreachable' — transport failure. Ordinary downtime; let the caller's
   //                   existing retry path handle it.
+  //   'slow'        — the port took the connection and nothing answered in time.
   let _identityWarned = false;
   let _legacyWarned = false;
   async function bridgeIdentityVerdict() {
@@ -6888,8 +6893,8 @@ async function runStdioBridge(httpUrl) {
         fetch(`${_cfg.base}/health?challenge=${nonce}`),
         BRIDGE_INIT_TIMEOUT_MS, 'bridge identity probe timed out'
       );
-    } catch (_) {
-      return 'unreachable';
+    } catch (err) {
+      return BRIDGE_SLOW_RE.test(String(err && err.message)) ? 'slow' : 'unreachable';
     }
     // 404 = pre-#67 bridge (its /health matched the path exactly, so a query
     // string fell through to the catch-all 404).
@@ -6926,6 +6931,17 @@ async function runStdioBridge(httpUrl) {
   const BRIDGE_INIT_TIMEOUT_MS = 8000;  // bound on a wedged (port-open) bridge handshake
   const BRIDGE_SEND_TIMEOUT_MS = 45000; // bound on established-session sends; > the bridge's 30s edit timeout
   const BRIDGE_DOWN_COOLDOWN_MS = 3000; // fast-fail window after a failed connect attempt
+  // How long one tools/list may wait for a bridge that is open but slow, all
+  // steps together. Claude Code gives a tools/list 30s and then shows NO tools,
+  // which is worse than the local catalog, so this stays under it.
+  // PINAKO_SHIM_LIST_HOLD_MS shortens it for tests only.
+  const LIST_HOLD_MS = Number(process.env.PINAKO_SHIM_LIST_HOLD_MS) > 0
+    ? Number(process.env.PINAKO_SHIM_LIST_HOLD_MS)
+    : 25000;
+  // A bridge slow for longer than this is stuck, not starting: hold no more.
+  const BRIDGE_STUCK_MS = 120000;
+  // Our own two bounds (probe, initialize) running out, and nothing else.
+  const BRIDGE_SLOW_RE = /^bridge (identity probe|initialize) timed out/;
 
   // ── Local fallback backend ──
   // A loopback transport wired straight to stdio: whatever the local server
@@ -6967,6 +6983,10 @@ async function runStdioBridge(httpUrl) {
   let ensureInFlight = null;         // mutex: concurrent callers share one connection attempt
   let lastConnectFailAt = 0;         // cooldown anchor so a wedged bridge doesn't cost 8s per message
   let clientProtocolVersion = '2025-03-26'; // the client's negotiated version, echoed to the bridge
+  let slowSince = 0;                 // when an open-but-slow bridge was first met; 0 = not slow
+  // tools/list requests not yet answered, and those answered here whose answer
+  // from the bridge may still come: id → { done, timer }. One answer each.
+  const openLists = new Map();
   let servedLocalToolsList = false;  // catalog was answered locally → notify list_changed on reconnect
   let downLogged = false;            // log unreachability once per outage, not per retry
   let lastVerdict = null;            // the last identity verdict; 'impostor' changes what the model is told
@@ -7005,6 +7025,14 @@ async function runStdioBridge(httpUrl) {
         shimSuppressIds.delete(msg.id);
         return;
       }
+      // The bridge's answer to a tools/list: the first answer wins. One that
+      // comes after the local catalog went out is dropped, and the client is
+      // told to list again.
+      if (msg && msg.method === undefined && openLists.has(msg.id)) {
+        const late = !settleList(msg.id);
+        openLists.delete(msg.id);
+        if (late) { tellListChanged(); return; }
+      }
       try { await stdio.send(msg); }
       catch (err) { process.stderr.write(`[stdio-mcp] reply error: ${err.message}\n`); }
     };
@@ -7017,6 +7045,32 @@ async function runStdioBridge(httpUrl) {
       if (downLogged && CONNECTION_ERR_RE.test(m)) return;
       process.stderr.write(`[stdio-mcp] remote transport error: ${m}\n`);
     };
+  }
+
+  // True the first time a tools/list is settled, false when it already was.
+  function settleList(id) {
+    const l = openLists.get(id);
+    if (!l || l.done) return false;
+    l.done = true;
+    clearTimeout(l.timer);
+    // Kept a while for a late answer from the bridge, then forgotten.
+    setTimeout(() => { if (openLists.get(id) === l) openLists.delete(id); }, 300000).unref();
+    return true;
+  }
+
+  function tellListChanged() {
+    if (!servedLocalToolsList) return;
+    servedLocalToolsList = false;
+    stdio.send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }).catch(() => {});
+  }
+
+  // The bridge is there but slow: keep trying for it while this request is open.
+  async function holdForSlowBridge(list) {
+    while (!list.done && slowSince && Date.now() - slowSince < BRIDGE_STUCK_MS) {
+      await new Promise((r) => setTimeout(r, 250));
+      if (await ensureRemote()) return true;
+    }
+    return false;
   }
 
   // Generation-aware teardown: pass the transport whose failure motivated the
@@ -7057,6 +7111,7 @@ async function runStdioBridge(httpUrl) {
     lastVerdict = verdict;
     if (verdict === 'impostor') throw new Error('ECONNREFUSED (bridge identity challenge answered incorrectly)');
     if (verdict === 'unreachable') throw new Error('fetch failed (bridge identity probe unreachable)');
+    if (verdict === 'slow') throw new Error('bridge identity probe timed out');
     if (verdict === 'legacy') noteLegacy();
     const t = new StreamableHTTPClientTransport(new URL(urlForVerdict(verdict)));
     wireRemoteListeners(t);
@@ -7106,6 +7161,7 @@ async function runStdioBridge(httpUrl) {
         remote = t;
         remoteProtoVersion = clientProtocolVersion;
         lastConnectFailAt = 0;
+        slowSince = 0;
         stopRetry();
         if (downLogged) {
           downLogged = false;
@@ -7119,13 +7175,12 @@ async function runStdioBridge(httpUrl) {
         // host-extension delta would otherwise linger until app restart).
         // Fire-and-forget: awaiting here would widen the window in which a
         // concurrent failure can tear down the session we just published.
-        if (servedLocalToolsList) {
-          servedLocalToolsList = false;
-          stdio.send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }).catch(() => {});
-        }
+        tellListChanged();
         return true;
       } catch (err) {
-        markRemoteDown((err && err.message) ? err.message : String(err));
+        const emsg = (err && err.message) ? err.message : String(err);
+        slowSince = BRIDGE_SLOW_RE.test(emsg) ? (slowSince || Date.now()) : 0;
+        markRemoteDown(emsg);
         return false;
       } finally {
         ensureInFlight = null;
@@ -7175,7 +7230,10 @@ async function runStdioBridge(httpUrl) {
       } catch (_) { /* stdio gone, give up */ }
       return;
     }
-    if (msg.method === 'tools/list') servedLocalToolsList = true;
+    if (msg.method === 'tools/list') {
+      if (openLists.has(msg.id) && !settleList(msg.id)) return;   // answered already, or called off
+      servedLocalToolsList = true;
+    }
     feedLocal(msg);
   }
 
@@ -7201,10 +7259,23 @@ async function runStdioBridge(httpUrl) {
       return;
     }
 
+    // One clock over everything a tools/list may wait for: the connect, the
+    // hold, the send and the bridge's answer. When it runs out the local
+    // catalog answers. A request the client calls off is not answered at all.
+    let list = null;
+    if (msg && msg.method === 'tools/list' && msg.id !== undefined && msg.id !== null) {
+      list = { done: false, timer: setTimeout(() => { respondWithoutBridge(msg, null); }, LIST_HOLD_MS) };
+      openLists.set(msg.id, list);
+    } else if (msg && msg.method === 'notifications/cancelled') {
+      settleList(msg.params && msg.params.requestId);
+    }
+
     // Lazy per-message connect: fails in milliseconds when nothing listens.
     // Snapshot the transport after ensure — a concurrent message's failure
     // path can tear `remote` down between the await resolving and our send.
-    const up = await ensureRemote();
+    let up = await ensureRemote();
+    if (!up && list) up = await holdForSlowBridge(list);
+    if (list && list.done) return;
     const t = remote;
     if (!up || !t) {
       await respondWithoutBridge(msg, null);
