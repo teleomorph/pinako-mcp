@@ -1640,6 +1640,8 @@ function _dropForwarder(browserId, reason) {
   if (!f) return;
   if (f.heartbeatTimer) clearInterval(f.heartbeatTimer);
   forwarders.delete(browserId);
+  const cached = cachedData.get(browserId);
+  if (cached) cached.channelClosedAt = Date.now();   // see _browserIsLive
   log(`Forwarder dropped: browserId=${(browserId||'').slice(0,16)}… reason=${reason}`);
   _failPendingRelaysFor(browserId, reason);
   for (const [requestId, entry] of pendingEdits) {
@@ -3457,20 +3459,43 @@ function containerOutline(rootNodes, opts) {
 }
 
 // ─── Browser routing helpers ─────────────────────────────────────────────────
-// `selectBrowser(arg)` resolves a `browser` tool argument (browserId or
-// case-insensitive brand name like "Brave") to a single cached entry.
-// `resolveBrowserData()` is the single decision point each tool uses to pick
-// data: returns either { data } (proceed) or { error } (return to caller).
-// Multi-browser ambiguity surfaces as a user-friendly error so the AI asks
-// the user which browser to use, instead of silently merging or guessing.
-function selectBrowser(arg) {
-  if (!arg) return null;
-  if (cachedData.has(arg)) return cachedData.get(arg);
-  const lower = String(arg).toLowerCase();
-  for (const data of cachedData.values()) {
-    if (data.browserBrand.toLowerCase() === lower) return data;
-  }
-  return null;
+// `resolveBrowserData()` is the single decision point each tool uses to pick a
+// browser: { data } (proceed) or { error } (return to the caller). The rule is
+// `selectBrowser()`'s, and it is the hosted connector's rule too, with the same
+// sentences: an exact browserId; else a brand exactly one browser has; else the user is asked, with the browserIds listed. A brand two browsers
+// share (two Chrome profiles) is a choice, never a guess: guessing can put a
+// write in the wrong profile.
+//
+// The cache keeps a browser after it disconnects, so an entry can be a leftover
+// of a browser that is also here under a new id (Pinako removed and installed
+// again). A leftover must not turn its brand into a choice, so an entry that is
+// not live steps aside for a live one of the same brand (browserChoices). It
+// still answers to its exact browserId, and a closed browser that is the only
+// one of its brand still counts, as it always has.
+//
+// Live: our own browser, one with an open channel, or one heard from in the
+// last 90 seconds. The window is what keeps a profile that is only
+// reconnecting (the extension retries after 30 seconds) from being passed over.
+const BROWSER_LIVE_WINDOW_MS = 90_000;
+function _browserIsLive(d) {
+  if (d.browserId === localBrowserId || forwarders.has(d.browserId)) return true;
+  return Date.now() - Math.max(d.updatedAt || 0, d.channelClosedAt || 0) < BROWSER_LIVE_WINDOW_MS;
+}
+const _brandKey = (d) => String(d.browserBrand || '').toLowerCase();
+function browserChoices() {
+  const all = [...cachedData.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  const liveBrands = new Set(all.filter(_browserIsLive).map(_brandKey));
+  return all.filter((d) => _browserIsLive(d) || !liveBrands.has(_brandKey(d)));
+}
+
+// `{ data }`, or `{ why }`: 'unknown' (no such browser), 'shared' (a brand more
+// than one has), 'unset' (none named and more than one is here).
+function selectBrowser(arg, choices) {
+  if (!arg) return choices.length === 1 ? { data: choices[0] } : { why: 'unset' };
+  if (cachedData.has(arg)) return { data: cachedData.get(arg) };
+  const byBrand = choices.filter((d) => _brandKey(d) === arg.toLowerCase());
+  if (byBrand.length === 1) return { data: byBrand[0] };
+  return { why: byBrand.length ? 'shared' : 'unknown' };
 }
 
 function noDataError() {
@@ -3488,36 +3513,25 @@ function noDataError() {
   };
 }
 
-function multiBrowserError() {
-  const brands = [...cachedData.values()].map(d => d.browserBrand);
-  const list = brands.join(', ');
-  const example = brands[0] ? `'${brands[0]}'` : "'Brave'";
-  return {
-    content: [{
-      type: 'text',
-      text: `Multiple Pinako installs detected: ${list}. Please specify which one with the 'browser' parameter (e.g., browser=${example}). Use list_browsers to see all connected browsers.`,
-    }],
-    isError: true,
-  };
-}
-
 function resolveBrowserData(browserArg) {
   if (cachedData.size === 0) return { error: noDataError() };
-  if (browserArg) {
-    const data = selectBrowser(browserArg);
-    if (!data) {
-      const available = [...cachedData.values()].map(d => d.browserBrand).join(', ');
-      return {
-        error: {
-          content: [{ type: 'text', text: `Browser '${browserArg}' not found. Connected browsers: ${available}.` }],
-          isError: true,
-        },
-      };
-    }
-    return { data };
+  const arg = browserArg === undefined || browserArg === null ? '' : String(browserArg).trim();
+  const choices = browserChoices();
+  const pick = selectBrowser(arg, choices);
+  if (pick.data) return { data: pick.data };
+  const shared = (d) => choices.filter((o) => _brandKey(o) === _brandKey(d)).length > 1;
+  const label = (d) => (shared(d) ? `${d.browserBrand} (browserId ${d.browserId})` : d.browserBrand);
+  let text;
+  if (pick.why === 'unknown') {
+    text = `Browser '${arg}' is not connected. Connected browsers: ${choices.map((d) => d.browserBrand).join(', ')}. Use list_browsers to see them.`;
+  } else if (pick.why === 'shared') {
+    const same = choices.filter((d) => _brandKey(d) === arg.toLowerCase()).map(label).join(', ');
+    text = `Browser '${arg}' matches more than one connected Pinako browser: ${same}. Call list_browsers, ask the user which one, then pass its browserId as the 'browser' argument. Do not guess.`;
+  } else {
+    const example = shared(choices[0]) ? choices[0].browserId : choices[0].browserBrand;
+    text = `Multiple Pinako browsers are connected: ${choices.map(label).join(', ')}. Specify which one with the 'browser' argument (e.g. browser="${example}"), or call list_browsers. Do not guess.`;
   }
-  if (cachedData.size === 1) return { data: cachedData.values().next().value };
-  return { error: multiBrowserError() };
+  return { error: { content: [{ type: 'text', text }], isError: true } };
 }
 
 // `tgAncestor` (N5) carries the nearest type='tabgroup' ancestor down the walk.
@@ -4901,7 +4915,7 @@ function createMcpServer(profile) {
       annotations: TOOL_ANNOTATIONS.list_browsers,
     },
     async () => {
-      const browsers = [...cachedData.values()]
+      const browsers = browserChoices()
         .map(d => ({
           browserBrand:     d.browserBrand,
           browserId:        d.browserId,
@@ -4911,8 +4925,7 @@ function createMcpServer(profile) {
           bookmarkCount:    (d.bookmarks || []).reduce((acc, root) => acc + countBookmarksRecursive(root), 0),
           docsCount:        Array.isArray(d.docs) ? d.docs.length : 0,
           subscriptionTier: Number.isFinite(d.userTier) ? d.userTier : 0,
-        }))
-        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        }));
       return { content: [{ type: 'text', text: JSON.stringify({ browsers, count: browsers.length }) }] };
     }
   );
