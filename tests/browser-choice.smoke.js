@@ -24,7 +24,7 @@ function cut(head) {
 }
 const PARTS = [
   'const _brandKey =', 'function browserChoices(', 'function selectBrowser(',
-  'function resolveBrowserData(', 'async function executeEdit(',
+  'function resolveBrowserData(', 'async function executeEdit(', 'function _registerHello(',
 ].map(cut).join('\n');
 
 // rows: [id, brand, connection], oldest first. A connection is 'local' (our own
@@ -39,14 +39,14 @@ function bridge(rows) {
     cachedData.set(browserId, { browserId, browserBrand, updatedAt: 1000 + i, ...(local ? { local } : { forwarderToken: how }) });
   });
   const deps = {
-    cachedData, forwarders, localBrowserId,
+    cachedData, forwarders, localBrowserId, helloConnections: new Map(),
     noDataError: () => ({ content: [{ type: 'text', text: 'NO DATA' }], isError: true }),
     log: () => {}, listConnections: () => [], _normalizeNotesScope: () => {},
     _checkConfirmedByUser: () => null, _checkNoteContentTierAtBridge: () => null,
     dispatchEdit: (op, id) => { sent.push(id); return { ok: true }; },
     dispatchEditViaSse: (op, id) => { sent.push(id); return { ok: true }; },
   };
-  const fns = new Function(...Object.keys(deps), `${PARTS}\nreturn { browserChoices, resolveBrowserData, executeEdit };`)(...Object.values(deps));
+  const fns = new Function(...Object.keys(deps), `${PARTS}\nreturn { browserChoices, resolveBrowserData, executeEdit, _registerHello };`)(...Object.values(deps));
   return {
     ...fns, sent,
     at: (arg) => { const r = fns.resolveBrowserData(arg); return r.data ? r.data.browserId : r.error.content[0].text; },
@@ -111,6 +111,15 @@ await check('a leftover of the same browser (its connection has a newer id) make
     assert.equal(b.at(), 'new');
     assert.equal(b.at('old'), 'old');
     assert.deepEqual(b.browserChoices().map((d) => d.browserId), ['new']);
+  }
+});
+
+await check('a connection that stops sharing tabs takes the data of its older ids with it, and nobody else\'s', () => {
+  for (const how of ['local', 't1']) {
+    const b = bridge([['other', 'Chrome', 't9'], ['old', 'Chrome', how], ['new', 'Chrome', how]]);
+    b._registerHello({ browserId: 'new', browserBrand: 'Chrome', tabs: false }, how === 'local' ? null : how, how === 'local');
+    assert.equal(b.at('Chrome'), 'other');
+    assert.match(b.at('old'), /is not connected/);
   }
 });
 

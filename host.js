@@ -2101,10 +2101,15 @@ function _registerHello(hello, forwarderToken, local) {
   if (!sameProcess) {
     log(`[${process.pid}] Connection registered: ${hello.browserBrand} (${hello.browserId.slice(0,16)}…)${hello.product ? ` [${hello.product}]` : ''}${local ? ', local' : ''}${hello.tabs ? '' : ', shares no tabs'}`);
   }
-  // A browser id that now says it shares no tabs must not keep serving tab
-  // data cached under it earlier.
-  if (!hello.tabs && cachedData.delete(hello.browserId)) {
-    log(`Dropped cached tab data for ${hello.browserId.slice(0,16)}…: that connection shares no tabs.`);
+  // A connection that now says it shares no tabs must not keep serving tab data
+  // cached earlier, under this id or an older id of the same connection.
+  if (!hello.tabs) {
+    for (const [id, d] of cachedData) {
+      const sameConnection = local ? d.local : (forwarderToken && d.forwarderToken === forwarderToken);
+      if (id !== hello.browserId && !sameConnection) continue;
+      cachedData.delete(id);
+      log(`Dropped cached tab data for ${id.slice(0,16)}…: that connection shares no tabs.`);
+    }
   }
 }
 
