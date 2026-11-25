@@ -23,34 +23,32 @@ function cut(head) {
   return SRC.slice(start, SRC.indexOf('\n}\n', start) + 3);
 }
 const PARTS = [
-  'const BROWSER_LIVE_WINDOW_MS =', 'function _browserIsLive(', 'const _brandKey =',
-  'function browserChoices(', 'function selectBrowser(', 'function resolveBrowserData(',
-  'function _dropForwarder(', 'async function executeEdit(',
+  'const _brandKey =', 'function browserChoices(', 'function selectBrowser(',
+  'function resolveBrowserData(', 'async function executeEdit(',
 ].map(cut).join('\n');
 
-const MIN = 60_000;
-// rows: [id, brand, 'local' | 'channel' | 'recent' | 'gone'], oldest first.
+// rows: [id, brand, connection], oldest first. A connection is 'local' (our own
+// browser) or a forwarder's token; 'closed ...' is a forwarder whose channel is gone.
 function bridge(rows) {
-  const now = 10_000_000;
   const cachedData = new Map(), forwarders = new Map(), sent = [];
   let localBrowserId = null;
   rows.forEach(([browserId, browserBrand, how], i) => {
-    if (how === 'local') localBrowserId = browserId;
-    if (how === 'channel') forwarders.set(browserId, {});
-    cachedData.set(browserId, { browserId, browserBrand, updatedAt: now - (how === 'recent' ? MIN : 10 * MIN) + i });
+    const local = how === 'local';
+    if (local) localBrowserId = browserId;
+    else if (!how.startsWith('closed')) forwarders.set(browserId, {});
+    cachedData.set(browserId, { browserId, browserBrand, updatedAt: 1000 + i, ...(local ? { local } : { forwarderToken: how }) });
   });
   const deps = {
-    cachedData, forwarders, localBrowserId, Date: { now: () => now },
+    cachedData, forwarders, localBrowserId,
     noDataError: () => ({ content: [{ type: 'text', text: 'NO DATA' }], isError: true }),
-    log: () => {}, clearInterval: () => {}, clearTimeout: () => {}, pendingEdits: new Map(),
-    _failPendingRelaysFor: () => {}, listConnections: () => [], _normalizeNotesScope: () => {},
+    log: () => {}, listConnections: () => [], _normalizeNotesScope: () => {},
     _checkConfirmedByUser: () => null, _checkNoteContentTierAtBridge: () => null,
     dispatchEdit: (op, id) => { sent.push(id); return { ok: true }; },
     dispatchEditViaSse: (op, id) => { sent.push(id); return { ok: true }; },
   };
-  const fns = new Function(...Object.keys(deps), `${PARTS}\nreturn { browserChoices, resolveBrowserData, executeEdit, _dropForwarder };`)(...Object.values(deps));
+  const fns = new Function(...Object.keys(deps), `${PARTS}\nreturn { browserChoices, resolveBrowserData, executeEdit };`)(...Object.values(deps));
   return {
-    ...fns, sent, forwarders,
+    ...fns, sent,
     at: (arg) => { const r = fns.resolveBrowserData(arg); return r.data ? r.data.browserId : r.error.content[0].text; },
   };
 }
@@ -70,14 +68,14 @@ await check('one browser: no argument, blank, brand in any case, id', () => {
 });
 
 await check('two brands: each brand works; no argument asks; a name nobody has says so', () => {
-  const b = bridge([['d2', 'Brave', 'channel'], ['d1', 'Chrome', 'local']]);
+  const b = bridge([['d2', 'Brave', 't2'], ['d1', 'Chrome', 'local']]);
   assert.equal(b.at('chrome'), 'd1');
   assert.equal(b.at('d2'), 'd2');
   assert.equal(b.at(), `Multiple Pinako browsers are connected: Chrome, Brave. Specify which one with the 'browser' argument (e.g. browser="Chrome"), or call list_browsers. Do not guess.`);
   assert.equal(b.at('Edge'), `Browser 'Edge' is not connected. Connected browsers: Chrome, Brave. Use list_browsers to see them.`);
 });
 
-const twins = () => bridge([['p3', 'chrome', 'channel'], ['p2', 'Brave', 'channel'], ['p1', 'Chrome', 'local']]);
+const twins = () => bridge([['p3', 'chrome', 't3'], ['p2', 'Brave', 't2'], ['p1', 'Chrome', 'local']]);
 await check('a brand two browsers share is asked, with the ids; an id and the other brand still work', () => {
   const b = twins();
   assert.equal(b.at('CHROME'), `Browser 'CHROME' matches more than one connected Pinako browser: Chrome (browserId p1), chrome (browserId p3). Call list_browsers, ask the user which one, then pass its browserId as the 'browser' argument. Do not guess.`);
@@ -96,28 +94,24 @@ await check('an edit by a shared brand is sent nowhere; by id it goes to that br
   assert.deepEqual(b.sent, ['p3']);
 });
 
-await check('a leftover of the same browser (a new id) makes no choice, and is not listed', () => {
-  const b = bridge([['old', 'Chrome', 'gone'], ['new', 'Chrome', 'local']]);
-  assert.equal(b.at('Chrome'), 'new');
-  assert.equal(b.at(), 'new');
-  assert.equal(b.at('old'), 'old');
-  assert.deepEqual(b.browserChoices().map((d) => d.browserId), ['new']);
-});
-
-await check('a closed browser that is the only one of its brand still counts', () => {
-  const b = bridge([['c', 'Chrome', 'gone'], ['v', 'Brave', 'local']]);
-  assert.equal(b.at('Chrome'), 'c');
-  assert.match(b.at(), /^Multiple Pinako browsers are connected: Brave, Chrome\./);
-  assert.match(bridge([['a', 'Chrome', 'gone'], ['b', 'Chrome', 'gone']]).at('Chrome'), /matches more than one/);
-});
-
-await check('a profile that is only reconnecting is not passed over', () => {
-  assert.match(bridge([['a', 'Chrome', 'recent'], ['b', 'Chrome', 'local']]).at('Chrome'), /matches more than one/);
-  // Quiet for ten minutes, then its channel drops: still a choice.
-  const b = bridge([['a', 'Chrome', 'channel'], ['b', 'Chrome', 'local']]);
-  b._dropForwarder('a', 'test');
-  assert.equal(b.forwarders.has('a'), false);
+await check('a closed profile is not passed over: the other profile of its brand is never picked for it', async () => {
+  const b = bridge([['a', 'Chrome', 'closed'], ['b', 'Chrome', 'local']]);
   assert.match(b.at('Chrome'), /matches more than one/);
+  assert.match(b.at(), /^Multiple Pinako browsers are connected/);
+  assert.equal((await b.executeEdit({ type: 'set_title' }, 'Chrome')).ok, false);
+  assert.equal((await b.executeEdit({ type: 'set_title' })).ok, false);
+  assert.deepEqual(b.sent, []);
+  assert.equal(bridge([['c', 'Chrome', 'closed'], ['v', 'Brave', 'local']]).at('Chrome'), 'c');
+});
+
+await check('a leftover of the same browser (its connection has a newer id) makes no choice, and is not listed', () => {
+  for (const how of ['local', 't1']) {
+    const b = bridge([['old', 'Chrome', how], ['new', 'Chrome', how]]);
+    assert.equal(b.at('Chrome'), 'new');
+    assert.equal(b.at(), 'new');
+    assert.equal(b.at('old'), 'old');
+    assert.deepEqual(b.browserChoices().map((d) => d.browserId), ['new']);
+  }
 });
 
 await check('list_browsers lists the same browsers the rule chooses from', () => {

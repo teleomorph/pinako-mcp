@@ -1252,6 +1252,7 @@ function handleNmMessage(msg) {
       updatedAt:      Date.now(),
       browserId,
       browserBrand,
+      local:          true,   // came over our own native connection (see browserChoices)
       userTier,
       userId,
       // Preserve forwarderToken across non-bookmark pushes — it was set
@@ -1640,8 +1641,6 @@ function _dropForwarder(browserId, reason) {
   if (!f) return;
   if (f.heartbeatTimer) clearInterval(f.heartbeatTimer);
   forwarders.delete(browserId);
-  const cached = cachedData.get(browserId);
-  if (cached) cached.channelClosedAt = Date.now();   // see _browserIsLive
   log(`Forwarder dropped: browserId=${(browserId||'').slice(0,16)}… reason=${reason}`);
   _failPendingRelaysFor(browserId, reason);
   for (const [requestId, entry] of pendingEdits) {
@@ -3466,26 +3465,23 @@ function containerOutline(rootNodes, opts) {
 // share (two Chrome profiles) is a choice, never a guess: guessing can put a
 // write in the wrong profile.
 //
-// The cache keeps a browser after it disconnects, so an entry can be a leftover
-// of a browser that is also here under a new id (Pinako removed and installed
-// again). A leftover must not turn its brand into a choice, so an entry that is
-// not live steps aside for a live one of the same brand (browserChoices). It
-// still answers to its exact browserId, and a closed browser that is the only
-// one of its brand still counts, as it always has.
-//
-// Live: our own browser, one with an open channel, or one heard from in the
-// last 90 seconds. The window is what keeps a profile that is only
-// reconnecting (the extension retries after 30 seconds) from being passed over.
-const BROWSER_LIVE_WINDOW_MS = 90_000;
-function _browserIsLive(d) {
-  if (d.browserId === localBrowserId || forwarders.has(d.browserId)) return true;
-  return Date.now() - Math.max(d.updatedAt || 0, d.channelClosedAt || 0) < BROWSER_LIVE_WINDOW_MS;
-}
+// A closed browser stays in the cache, and it still makes its brand a choice: a
+// profile that closed, or is only reconnecting, is not the same browser as the
+// other profile, so "the only one connected now" would be a guess too. The one
+// entry that steps aside is a leftover of the SAME browser: one native connection
+// is one browser, so when a connection has reported two ids, the newer one is it.
+// The old entry still answers to its exact browserId.
 const _brandKey = (d) => String(d.browserBrand || '').toLowerCase();
 function browserChoices() {
-  const all = [...cachedData.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  const liveBrands = new Set(all.filter(_browserIsLive).map(_brandKey));
-  return all.filter((d) => _browserIsLive(d) || !liveBrands.has(_brandKey(d)));
+  const seen = new Set();
+  return [...cachedData.values()]
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .filter((d) => {
+      const connection = d.local ? 'local' : (d.forwarderToken || `id:${d.browserId}`);
+      if (seen.has(connection)) return false;
+      seen.add(connection);
+      return true;
+    });
 }
 
 // `{ data }`, or `{ why }`: 'unknown' (no such browser), 'shared' (a brand more
@@ -6984,8 +6980,8 @@ async function runStdioBridge(httpUrl) {
   let lastConnectFailAt = 0;         // cooldown anchor so a wedged bridge doesn't cost 8s per message
   let clientProtocolVersion = '2025-03-26'; // the client's negotiated version, echoed to the bridge
   let slowSince = 0;                 // when an open-but-slow bridge was first met; 0 = not slow
-  // tools/list requests not yet answered, and those answered here whose answer
-  // from the bridge may still come: id → { done, timer }. One answer each.
+  // tools/list requests, open and lately answered: id → { done, timer }. One answer
+  // each: whatever comes after the first is dropped.
   const openLists = new Map();
   let servedLocalToolsList = false;  // catalog was answered locally → notify list_changed on reconnect
   let downLogged = false;            // log unreachability once per outage, not per retry
@@ -7028,10 +7024,9 @@ async function runStdioBridge(httpUrl) {
       // The bridge's answer to a tools/list: the first answer wins. One that
       // comes after the local catalog went out is dropped, and the client is
       // told to list again.
-      if (msg && msg.method === undefined && openLists.has(msg.id)) {
-        const late = !settleList(msg.id);
-        openLists.delete(msg.id);
-        if (late) { tellListChanged(); return; }
+      if (msg && msg.method === undefined && openLists.has(msg.id) && !settleList(msg.id)) {
+        tellListChanged();
+        return;
       }
       try { await stdio.send(msg); }
       catch (err) { process.stderr.write(`[stdio-mcp] reply error: ${err.message}\n`); }
@@ -7053,7 +7048,7 @@ async function runStdioBridge(httpUrl) {
     if (!l || l.done) return false;
     l.done = true;
     clearTimeout(l.timer);
-    // Kept a while for a late answer from the bridge, then forgotten.
+    // Kept a while for a second answer still under way, then forgotten.
     setTimeout(() => { if (openLists.get(id) === l) openLists.delete(id); }, 300000).unref();
     return true;
   }
@@ -7302,8 +7297,9 @@ async function runStdioBridge(httpUrl) {
         process.stderr.write('[stdio-mcp] stale session — re-handshaking transparently...\n');
         teardownRemote(t);
         try {
-          if (await ensureRemote()) {
+          if (await ensureRemote() || (list && await holdForSlowBridge(list))) {
             const t2 = remote;
+            if (list && list.done) return;
             if (t2) {
               await withTimeout(t2.send(msg), BRIDGE_SEND_TIMEOUT_MS, 'bridge send timed out');
               process.stderr.write('[stdio-mcp] request retried after re-handshake\n');
