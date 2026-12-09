@@ -3833,7 +3833,7 @@ BOOKMARK SCOPE RECOVERY MODEL - READ BEFORE ANY scope:"bookmarks" MUTATION:
 
 Before the FIRST destructive bookmark op in a session AND before any batch affecting more than ~3 bookmarks, surface this warning to the user VERBATIM and obtain explicit fresh confirmation:
 
-"Unlike deletions in your main tree or Pinako Libraries, deletions of bookmarks cannot be undone. Out of precaution, you can use the import/export button on the Bookmarks panel to create a backup before allowing AI to edit them."
+"Bookmark deletions can be undone only while Pinako stays open; after that, a backup is the only way back. Out of precaution, you can use the import/export button on the Bookmarks panel to create a backup before allowing AI to edit them."
 
 Do not paraphrase it - the import/export pointer is what the user acts on. It is NOT satisfied by an earlier confirmation of a different scope. Backup options when asked: Pinako's bookmark export (import/export button on the Bookmarks panel - preserves tags/memos/star colors/custom nesting) or the browser's native bookmarks HTML export (simplest; URLs + folders only). For batch bookmark REORDERING (not deletion), one backup-suggestion sentence is enough. Once acknowledged, do NOT re-warn for contiguous bookmark ops in the same workflow - once per session, once per batch, not per call.
 
@@ -5557,7 +5557,7 @@ function createMcpServer(profile) {
   }, async (args) => writeToolHandler('create_library_group', args));
 
   srv.registerTool('delete_library_group', {
-    description: 'Removes a library group. TWO MODES via cascadeMembers: (1) DEFAULT (cascadeMembers omitted/false) — DISSOLVE: member libraries are KEPT and re-appear in the standalone library card list at the position the group occupied. Safe; non-destructive. (2) cascadeMembers:true — DESTRUCTIVE: also deletes each member library (owned libraries are deleted from cloud; linked libraries are unlinked from this account). REQUIRES EXPLICIT USER APPROVAL when cascadeMembers:true: set confirmedByUser:true ONLY after the user has confirmed they want to lose the libraries\' content. While the popup stays open, undo restores the group and the cascaded libraries with their contents; once the popup closes the deletion is final. Engine + bridge both enforce confirmedByUser when cascading.',
+    description: 'Removes a library group. TWO MODES via cascadeMembers: (1) DEFAULT (cascadeMembers omitted/false) — DISSOLVE: member libraries are KEPT and re-appear in the standalone library card list at the position the group occupied. Safe; non-destructive. (2) cascadeMembers:true — DESTRUCTIVE: also deletes each member library (owned libraries are deleted from cloud; linked libraries are unlinked from this account). REQUIRES EXPLICIT USER APPROVAL when cascadeMembers:true: set confirmedByUser:true ONLY after the user has confirmed they want to lose the libraries\' content. While the popup stays open, undo restores the group and the cascaded libraries the user owns, with their contents (not after a bulk_apply delete; linked libraries must be linked again); once the popup closes the deletion is final. Engine + bridge both enforce confirmedByUser when cascading.',
     inputSchema: {
       groupId:         z.string().describe('Group id to remove.'),
       cascadeMembers:  z.boolean().optional().describe('FALSE (default) = dissolve, libraries kept. TRUE = also delete member libraries. Destructive when true.'),
@@ -5629,7 +5629,7 @@ function createMcpServer(profile) {
   }, async (args) => writeToolHandler('set_library_description', args));
 
   srv.registerTool('delete_library', {
-    description: 'Permanently deletes a single library and ALL its content (tabs, notes, tags, memos, child windows/groups/folders). Removes the library from any group it belongs to AND from the panel order. DESTRUCTIVE: while the popup stays open, Ctrl+Z brings the library back with its content, its place in its group and in the panel order, and its cloud copy; once the popup closes the deletion is final. confirmedByUser:true is REQUIRED — obtain explicit user approval for THIS specific library deletion (not as a default, not on retry). Returns LIBRARY_NOT_FOUND for unknown ids. To remove a library from a group without deleting its content, use remove_library_from_group instead.',
+    description: 'Permanently deletes a single library and ALL its content (tabs, notes, tags, memos, child windows/groups/folders). Removes the library from any group it belongs to AND from the panel order. DESTRUCTIVE: while the popup stays open, Ctrl+Z brings the library back with its content, its place in its group and the panel order (not after a bulk_apply delete), and its cloud copy; once the popup closes the deletion is final. confirmedByUser:true is REQUIRED — obtain explicit user approval for THIS specific library deletion (not as a default, not on retry). Returns LIBRARY_NOT_FOUND for unknown ids. To remove a library from a group without deleting its content, use remove_library_from_group instead.',
     inputSchema: {
       libraryId:        z.string().describe('Target library id (folder-* format, from list_libraries / get_library).'),
       // 2026-05-24: tightened from z.boolean() to z.literal(true). Pre-fix
