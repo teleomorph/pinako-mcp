@@ -28,3 +28,6 @@ desktop.ini
 
 tests/connections-rs/Cargo.lock
 tests/connections-rs/target/
+
+# Test builds of the service (setup/build.js --test-trust)
+dist-test/

@@ -24,6 +24,12 @@
  *   node setup/build.js --all       ← all platforms
  *   node setup/build.js --no-tauri  ← skip Tauri step
  *   node setup/build.js --no-cli    ← skip CLI installer step
+ *
+ * A TEST BUILD of the service, for trying the self-update end to end:
+ *   node setup/build.js --test-trust <trust.json> [--test-version 1.3.90]
+ * It trusts the test keys and test address in that file instead of
+ * update/trust.js, says "update-trust: TEST" in --diag, goes to dist-test/
+ * (never dist/), and builds no installer. NEVER PUBLISH ONE.
  */
 
 import { execSync } from 'node:child_process';
@@ -33,13 +39,29 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT      = path.join(__dirname, '..');
-const DIST      = path.join(ROOT, 'dist');
+
+function argValue(name) {
+  const i = process.argv.indexOf(name);
+  const v = i === -1 ? undefined : process.argv[i + 1];
+  return (v && !v.startsWith('--')) ? v : undefined;
+}
+const testTrustFile = argValue('--test-trust');
+const testVersion   = argValue('--test-version');
+if (process.argv.includes('--test-trust') && !testTrustFile) {
+  console.error('--test-trust needs a file.'); process.exit(1);
+}
+if (testVersion && !testTrustFile) {
+  console.error('--test-version only works with --test-trust: a release takes its version from package.json.'); process.exit(1);
+}
+
+// A test build never lands where release files are picked up from.
+const DIST      = path.join(ROOT, testTrustFile ? 'dist-test' : 'dist');
 const STAGED    = path.join(DIST, '_staged');
 const INSTALLER = path.join(ROOT, 'installer');
 
 const buildAll        = process.argv.includes('--all');
-const skipTauri       = process.argv.includes('--no-tauri');
-const skipCliInstaller = process.argv.includes('--no-cli');
+const skipTauri       = process.argv.includes('--no-tauri') || !!testTrustFile;
+const skipCliInstaller = process.argv.includes('--no-cli') || !!testTrustFile;
 
 // Node 24 LTS via @yao-pkg/pkg (vercel/pkg is archived and capped at node18).
 const TARGETS_DEFAULT = ['node24-win-x64'];
@@ -111,6 +133,35 @@ function esbuildBundle(entryPoint, outFile) {
   );
 }
 
+// The service bundle of a TEST BUILD: the same bundle, with the test trust
+// object compiled in (host.js reads __PINAKO_TEST_TRUST__) and, when asked, a
+// different version number, so two builds can stand in for "old" and "new"
+// without touching package.json.
+async function esbuildTestBundle(entryPoint, outFile) {
+  const { readTestTrust } = await import('../update/trust.js');
+  const trust = JSON.parse(fs.readFileSync(testTrustFile, 'utf8'));
+  if (!readTestTrust(trust)) throw new Error(`${testTrustFile} is not a usable test trust file (it needs keys, manifestUrls and assetPrefix).`);
+  if (testVersion && !/^\d+\.\d+\.\d+$/.test(testVersion)) throw new Error('--test-version is X.Y.Z.');
+  const esbuild = await import('esbuild');
+  const rootPkg = path.join(ROOT, 'package.json');
+  await esbuild.build({
+    entryPoints: [path.join(ROOT, entryPoint)],
+    bundle: true, platform: 'node', format: 'cjs', treeShaking: true, minify: true,
+    outfile: outFile,
+    define: { __PINAKO_TEST_TRUST__: JSON.stringify(trust) },
+    plugins: testVersion ? [{
+      name: 'test-version',
+      setup(b) {
+        b.onLoad({ filter: /package\.json$/ }, (args) => {
+          if (path.resolve(args.path) !== rootPkg) return undefined;
+          const pkgJson = JSON.parse(fs.readFileSync(rootPkg, 'utf8'));
+          return { contents: JSON.stringify({ ...pkgJson, version: testVersion }), loader: 'json' };
+        });
+      },
+    }] : [],
+  });
+}
+
 // ─── Stage 2: pkg ─────────────────────────────────────────────────────────────
 
 function pkgWrap(bundleFile, target, outFile) {
@@ -179,7 +230,12 @@ async function build() {
   step('Stage 1: bundling with esbuild...');
 
   const serviceBundle = path.join(STAGED, 'host.cjs');
-  esbuildBundle('host.js', serviceBundle);
+  if (testTrustFile) {
+    console.log(`\n  \x1b[41m\x1b[37m TEST BUILD \x1b[0m  trust: ${testTrustFile}${testVersion ? `, version ${testVersion}` : ''}. Output: dist-test/. Never publish it.\n`);
+    await esbuildTestBundle('host.js', serviceBundle);
+  } else {
+    esbuildBundle('host.js', serviceBundle);
+  }
   console.log(`  \x1b[32m✓\x1b[0m  host.js → _staged/host.cjs`);
 
   // ── Stage 2: wrap with pkg (once per target) ──────────────────────────────

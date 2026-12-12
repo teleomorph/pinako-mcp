@@ -26,6 +26,8 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import pkg from './package.json' with { type: 'json' };
 import { PINAKO_ICONS } from './icons.js';
+import { createUpdater } from './update/updater.js';
+import { PRODUCTION_TRUST, readTestTrust, platformKey as updatePlatformKey } from './update/trust.js';
 
 // ─── Debug log file ───────────────────────────────────────────────────────────
 // Cross-platform log path (host.js is bundled independently — no import from setup/paths.js)
@@ -597,6 +599,36 @@ if (HOOK_NAME) {
   process.on('unhandledRejection', () => { try { process.exit(0); } catch (_) {} });
 }
 
+// ─── Self-update: what this build trusts ─────────────────────────────────────
+// update/trust.js is compiled in, and nothing outside the program can change it
+// in a release. Two test doors, neither of them open in a released build:
+//   • a TEST BUILD carries its own trust object (setup/build.js --test-trust)
+//     and says so in --diag ("update-trust: TEST");
+//   • a run from source, never a packaged program, may read one from the file
+//     PINAKO_UPDATE_TEST_TRUST names.
+const UPDATE_TRUST = (() => {
+  try {
+    if (typeof __PINAKO_TEST_TRUST__ !== 'undefined') {
+      const t = readTestTrust(__PINAKO_TEST_TRUST__);
+      if (t) return t;
+    }
+  } catch (_) {}
+  if (!process.pkg && process.env.PINAKO_UPDATE_TEST_TRUST) {
+    try {
+      const t = readTestTrust(JSON.parse(fs.readFileSync(process.env.PINAKO_UPDATE_TEST_TRUST, 'utf8')));
+      if (t) return t;
+    } catch (_) {}
+  }
+  return PRODUCTION_TRUST;
+})();
+// The updater itself is made near the bottom of this file ("Self-update").
+let _updater = null;
+// The last moment an AI app or a forwarder asked this process for anything, and
+// how many such requests are being answered right now. Only the self-update
+// reads them, to find a quiet moment.
+let _lastBridgeActivityAt = Date.now();
+let _httpInFlight = 0;
+
 // ─── In-memory cache (per browser) ────────────────────────────────────────────
 // Map<browserId, { tree, libraries, globalNotes, updatedAt, browserId, browserBrand }>.
 // Each Pinako install (Chrome, Brave, Edge, etc.) writes to its own entry,
@@ -752,6 +784,7 @@ const HOST_PROTOCOL_TYPES = new Set([
   'getTree', 'applyEdit', 'enqueueAgentCommand', 'heartbeat', 'diagnosticPing',
   'treeUpdate', 'treeResponse', 'editApplied', 'editFailed', 'applyEditReceived',
   'diagnosticPong', 'organizeStateUpdate', 'productHello',
+  'bridgeUpdate', 'bridgeUpdateApply', 'bridgeUpdateAuto',
 ]);
 
 // ─── Phase 2 Slice B: SSE forwarder infrastructure (leader-side) ──────────────
@@ -869,8 +902,10 @@ if (!HOOK_NAME) {
 // (Pinako/bridge-update.js). Extensions before that field ignore it. A Bridge
 // run from source says so: there is no download to send it to. Leader and
 // forwarder alike: each browser hears from the process it started.
+// `bridgeUpdate` (absent when this Bridge cannot update itself) is what the
+// self-update has to say: see "Self-update" near the bottom of this file.
 function askForTree() {
-  nmWrite({ type: 'getTree', bridgeVersion: pkg.version, bridgePackaged: !!process.pkg });
+  nmWrite({ type: 'getTree', bridgeVersion: pkg.version, bridgePackaged: !!process.pkg, bridgeUpdate: _bridgeUpdateStatus() });
 }
 
 function nmWrite(obj) {
@@ -966,6 +1001,10 @@ if (process.argv.includes('--diag')) {
   process.stdout.write(
     `node: ${process.version} (${process.platform}-${process.arch})\n` +
     `packaged: ${process.pkg ? 'yes' : 'no'}\n` +
+    // The self-update runs a downloaded build with --diag before it lets it
+    // in, and reads these two lines (update/updater.js, setup/update-release.js).
+    `version: ${pkg.version}\n` +
+    `update-trust: ${UPDATE_TRUST.test ? 'TEST' : `production (line ${UPDATE_TRUST.line})`}\n` +
     `node:sqlite: ${sqliteState}\n` +
     `hook-runner: ${HOOK_NAMES.join(', ')}\n`
   );
@@ -1146,6 +1185,10 @@ function handleNmMessage(msg) {
   }
   if (msg.type === 'productHello') {
     _onLocalHello(msg);
+    return;
+  }
+  if (msg.type === 'bridgeUpdateApply' || msg.type === 'bridgeUpdateAuto') {
+    _onBridgeUpdateMessage(msg);
     return;
   }
   if (msg.type === 'treeUpdate' || msg.type === 'treeResponse') {
@@ -1906,6 +1949,7 @@ function _scheduleSseReconnect() {
 }
 
 function _handleSseEvent(eventText) {
+  _lastBridgeActivityAt = Date.now();   // the leader asked this forwarder for something
   // SSE event format: "event: name\ndata: payload" terminated by "\n\n".
   // Lines starting with ":" are comments (heartbeats); skip them.
   const lines = eventText.split('\n');
@@ -5893,6 +5937,27 @@ const httpServer = http.createServer(async (req, res) => {
   let reqPath = req.url || '';
   { const q = reqPath.indexOf('?'); if (q !== -1) reqPath = reqPath.slice(0, q); }
 
+  // For the self-update's quiet moment. A liveness probe is not work, and a
+  // GET is a stream that stays open for as long as its client lives, so
+  // neither counts as "being answered right now".
+  if (reqPath !== '/health') {
+    _lastBridgeActivityAt = Date.now();
+    if (req.method !== 'GET') {
+      _httpInFlight++;
+      // 'finish' is the answer going out; 'close' alone can come only when a
+      // kept-alive connection is dropped, many seconds later. Whichever is first.
+      let counted = true;
+      const done = () => {
+        if (!counted) return;
+        counted = false;
+        _httpInFlight = Math.max(0, _httpInFlight - 1);
+        _lastBridgeActivityAt = Date.now();
+      };
+      res.once('finish', done);
+      res.once('close', done);
+    }
+  }
+
   // Health check. Doubles as the port-squat challenge endpoint: ?challenge=N
   // returns HMAC(token, N), which our own shim + forwarders verify before
   // trusting whoever holds 37421 (see #67 — a squatter that can't answer
@@ -6781,6 +6846,118 @@ async function tryBindOrForward(initialAttempt) {
   }
   process.stderr.write(`[pinako-mcp] HTTP error: ${r.error?.message || 'unknown'}\n`);
   if (initialAttempt) process.exit(1);
+}
+
+// ─── Self-update ──────────────────────────────────────────────────────────────
+// update/updater.js does the work and holds the safety rules; update/trust.js
+// holds what is trusted. This is only the wiring.
+//
+// WHO. Every Bridge process a browser started (leader or forwarder), in a
+// packaged build that has update keys. Not the --stdio-mcp shim, not --hook,
+// and not a run from source: there is no program to replace (a source run
+// under a test trust file replaces the temp file that file names).
+//
+// WHAT PINAKO HEARS. `bridgeUpdate`, on every getTree and whenever it changes:
+//   { can, auto, state, version, progress, code }
+//   state: none | available | downloading | verifying | installed | failed,
+//          and 'restarting' once, just before this process ends for the new one.
+// WHAT PINAKO MAY ASK (handleNmMessage): bridgeUpdateApply (install it now),
+// bridgeUpdateAuto { on } (install later ones without asking). Both arrive only
+// on the native port, from the Pinako extension itself. None of the three
+// travels through the leader/forwarder relay (HOST_PROTOCOL_TYPES).
+//
+// WHEN THE NEW BUILD TAKES OVER. The swap leaves this process running from the
+// renamed old file, and nothing is interrupted. It ends by itself when the
+// browser closes the port, as it always has, and the next start is the new
+// build. So that an old Bridge does not go on serving for hours, a process
+// whose program has been replaced ends at the first QUIET moment: nothing in
+// flight, and nothing asked of it for UPDATE_QUIET_MS. Pinako reconnects, and
+// that starts the new build. Never while an AI app is in the middle of a call.
+const UPDATE_TIMING = Object.freeze({
+  firstCheckMs: 60_000,          // after this process started
+  tickMs: 3600_000,              // look again (update/updater.js decides whether a fetch is due)
+  pollMs: 10_000,                // tell Pinako what changed; end at a quiet moment
+  quietMs: 60_000,
+  cleanAfterMs: 120_000,
+  ...((UPDATE_TRUST.test && UPDATE_TRUST.timings) || {}),
+});
+
+function _bridgeUpdateStatus() {
+  if (!_updater) return undefined;
+  try { return _updater.status(); } catch (_) { return undefined; }
+}
+
+let _lastBridgeUpdateSent = '';
+function _sendBridgeUpdate() {
+  const st = _bridgeUpdateStatus();
+  if (!st) return;
+  const text = JSON.stringify(st);
+  if (text === _lastBridgeUpdateSent) return;
+  _lastBridgeUpdateSent = text;
+  try { nmWrite({ type: 'bridgeUpdate', ...st }); } catch (_) {}
+}
+
+function _onBridgeUpdateMessage(msg) {
+  if (!_updater) {
+    try { nmWrite({ type: 'bridgeUpdate', can: false, auto: false, state: 'none', version: '' }); } catch (_) {}
+    return;
+  }
+  if (msg.type === 'bridgeUpdateAuto') {
+    _updater.setAuto(msg.on === true);
+    log(`[update] "install updates without asking" is now ${msg.on === true ? 'on' : 'off'}.`);
+    if (msg.on === true) _updater.tick().catch(() => {});
+    return;
+  }
+  // bridgeUpdateApply. Whatever happens is in status(), and so reaches Pinako.
+  _updater.apply().then(_sendBridgeUpdate, _sendBridgeUpdate);
+}
+
+function _bridgeIsQuiet() {
+  if (pendingEdits.size > 0 || _httpInFlight > 0 || _extHasPendingWork()) return false;
+  return Date.now() - _lastBridgeActivityAt >= UPDATE_TIMING.quietMs;
+}
+
+function _selfUpdatePoll() {
+  if (!_updater) return;
+  _sendBridgeUpdate();
+  if (_stdinEnded) return;   // the browser is gone: this process is already on its way out
+  let pending = null;
+  try { pending = _updater.restartPending(); } catch (_) {}
+  if (!pending || !_bridgeIsQuiet()) return;
+  log(`[${process.pid}] exiting so Bridge ${pending.version} takes over (this one is ${pkg.version}). Nothing was in progress.`);
+  try { nmWrite({ type: 'bridgeUpdate', can: true, auto: false, state: 'restarting', version: pending.version }); } catch (_) {}
+  setTimeout(() => process.exit(0), 250);
+}
+
+if (!BRIDGE_URL && !HOOK_NAME) {
+  const target = process.pkg ? process.execPath : (UPDATE_TRUST.test ? UPDATE_TRUST.targetPath : '');
+  if (target && Array.isArray(UPDATE_TRUST.keys) && UPDATE_TRUST.keys.length > 0) {
+    _updater = createUpdater({
+      trust: UPDATE_TRUST,
+      currentVersion: pkg.version,
+      targetPath: target,
+      stateDir: path.dirname(LOG_PATH),
+      platformKey: updatePlatformKey(),
+      log,
+      onChange: () => { try { _sendBridgeUpdate(); } catch (_) {} },
+      timings: (UPDATE_TRUST.test && UPDATE_TRUST.timings) || undefined,
+      // A run from source under a test file replaces a temp file that is not a
+      // program, so it cannot be started once. A packaged build always is.
+      ...((!process.pkg && UPDATE_TRUST.test && UPDATE_TRUST.skipSelfTest) ? { selfTest: async () => {} } : {}),
+    });
+    if (UPDATE_TRUST.test) log('[update] THIS IS A TEST BUILD: it trusts test keys and a test address. Never publish it.');
+    const later = (fn, ms, repeat) => {
+      const t = repeat ? setInterval(fn, ms) : setTimeout(fn, ms);
+      if (typeof t.unref === 'function') t.unref();
+    };
+    const tick = () => { _updater.tick().then(_sendBridgeUpdate, () => {}); };
+    later(tick, UPDATE_TIMING.firstCheckMs, false);
+    later(tick, UPDATE_TIMING.tickMs, true);
+    later(_selfUpdatePoll, UPDATE_TIMING.pollMs, true);
+    // Old copies an earlier update renamed aside. Only the build that replaced
+    // them clears them, and only once it has been up for a while.
+    later(() => { try { if (!_updater.restartPending()) _updater.cleanOldCopies(); } catch (_) {} }, UPDATE_TIMING.cleanAfterMs, false);
+  }
 }
 
 // NOT IN --hook MODE either: a hook run must never bind the port, forward to a

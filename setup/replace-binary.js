@@ -83,7 +83,17 @@ export function replaceBinary(file, bytes) {
     try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     if (process.platform !== 'win32') fs.chmodSync(fresh, 0o755);
   } catch (e) { dropFresh(); throw e; }
+  swapIn(file, fresh);
+}
 
+/**
+ * Put the finished file `fresh` (same folder as `file`) where `file` is. When
+ * this throws, the file that was there is still there and `fresh` is gone. The
+ * Bridge's own updater (update/updater.js) calls this with a download it has
+ * already checked.
+ */
+export function swapIn(file, fresh) {
+  const dropFresh = () => { try { fs.unlinkSync(fresh); } catch (_) {} };
   const aside = `${file}.old-${Date.now()}`;
   const hadOld = fs.existsSync(file);
   if (hadOld) {

@@ -57,6 +57,9 @@ node tests/forwarder-reregister.smoke.js  # a follower Bridge re-registers after
 node tests/connections.smoke.js       # an update keeps the connected apps and connects no others (temp folders only)
 node tests/browser-choice.smoke.js    # which browser a call lands in: a brand two browsers share is asked, never guessed
 node tests/shim-slow-bridge.smoke.js  # the shim holds tools/list for a Bridge that is open but slow (about 40s)
+node tests/update-manifest.smoke.js   # self-update: a release list is believed only when signed, for this line, and newer
+node tests/updater.smoke.js           # self-update: a good release is swapped in; anything tampered or off-site is refused
+node tests/update-host.smoke.js       # self-update as Pinako sees it: told, asked, swapped, and ended only at a quiet moment (about a minute)
 ```
 
 They exit non-zero on failure and are safe to run any time.

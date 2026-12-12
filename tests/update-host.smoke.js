@@ -1,0 +1,240 @@
+/**
+ * tests/update-host.smoke.js — the Bridge's self-update, as Pinako sees it
+ *
+ * Standalone: `node tests/update-host.smoke.js`. No browser, no extension: it
+ * starts real host.js processes on a scratch port with an isolated data folder
+ * and plays the browser over native messaging. The "program" that gets
+ * replaced is a temp file, and the release comes from a web server on this
+ * computer, signed with a key made for this run.
+ *
+ * What it pins:
+ *   - Pinako is told a newer Bridge exists, and nothing is downloaded until it asks.
+ *   - Asked, the Bridge downloads, checks, swaps, and says so.
+ *   - It does NOT end while an AI app is still asking it things; it ends, for
+ *     the new build, once things have been quiet.
+ *   - An old Bridge that starts after the swap does not end itself in a loop.
+ *   - A tampered download is refused, the program is untouched, the Bridge lives.
+ *   - "Automatically from now on" installs without being asked.
+ *   - A Bridge without update keys says nothing and does nothing.
+ */
+
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { makeKeyPair, buildPayload, signPayload } from '../setup/update-release.js';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const HOST_JS = path.join(HERE, '..', 'host.js');
+const RUNNING = JSON.parse(fs.readFileSync(path.join(HERE, '..', 'package.json'), 'utf8')).version;
+const [MAJOR, MINOR, PATCH] = RUNNING.split('.').map(Number);
+const NEWER = `${MAJOR}.${MINOR}.${PATCH + 50}`;
+const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'pinako-update-host-'));
+const OLD = Buffer.from('the old program');
+const NEW = Buffer.from(`the new program ${NEWER} `.repeat(3000));
+const sha = (b) => createHash('sha256').update(b).digest('hex');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let passed = 0, failed = 0;
+function check(label, ok, detail) {
+  if (ok) { passed++; console.log(`  \x1b[32m✓\x1b[0m ${label}`); }
+  else { failed++; console.log(`  \x1b[31m✗\x1b[0m ${label}${detail !== undefined ? `\n      ${typeof detail === 'string' ? detail : JSON.stringify(detail)}` : ''}`); }
+}
+
+// ── The release server ──────────────────────────────────────────────────────
+const key = makeKeyPair();
+const srv = { body: NEW, dl: 0 };
+const server = http.createServer((req, res) => {
+  if (req.url === '/list.json') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(signPayload(buildPayload({
+      product: 'pinako-ai-bridge', line: MAJOR, version: NEWER, published: new Date().toISOString(),
+      assets: { [`${process.platform}-${process.arch}`]: { url: `${site}/dl/svc`, size: NEW.length, sha256: sha(NEW) } },
+    }), key.privatePem, 't1'));
+    return;
+  }
+  if (req.url === '/dl/svc') { srv.dl++; res.writeHead(200, { 'Content-Length': srv.body.length }); res.end(srv.body); return; }
+  res.writeHead(404); res.end();
+});
+await new Promise((r) => server.listen(0, '127.0.0.1', r));
+const site = `http://127.0.0.1:${server.address().port}`;
+
+// ── One Bridge, with its own data folder, port and "program" ────────────────
+let nextPort = 37840;
+const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('PINAKO_')));
+const live = new Set();
+
+function startBridge(name, { trust = true, dataDir } = {}) {
+  const dir = dataDir || path.join(ROOT, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const target = path.join(dir, 'svc');
+  if (!fs.existsSync(target)) fs.writeFileSync(target, OLD);
+  const port = nextPort++;
+  const env = {
+    ...baseEnv,
+    PINAKO_MCP_PORT: String(port),
+    APPDATA: dir, LOCALAPPDATA: dir, HOME: dir, USERPROFILE: dir,
+    PINAKO_NO_SHELL_OPEN: '1', PINAKO_EMB_DISABLE: '1', PINAKO_FTS_DISABLE: '1', PINAKO_MIGRATE_DISABLE: '1',
+  };
+  if (trust) {
+    const trustFile = path.join(dir, 'test-trust.json');
+    fs.writeFileSync(trustFile, JSON.stringify({
+      keys: [{ id: 't1', x: key.x }],
+      manifestUrls: [`${site}/list.json`],
+      assetPrefix: `${site}/dl/`,
+      line: MAJOR,
+      targetPath: target,
+      skipSelfTest: true,
+      timings: { firstCheckMs: 300, tickMs: 600_000, pollMs: 150, quietMs: 1500, cleanAfterMs: 600_000 },
+    }));
+    env.PINAKO_UPDATE_TEST_TRUST = trustFile;
+  }
+  const child = spawn(process.execPath, [HOST_JS], { env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  live.add(child);
+  const b = { name, dir, target, port, child, messages: [], exit: null };
+  let buf = Buffer.alloc(0);
+  child.stdout.on('data', (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 4) {
+      const len = buf.readUInt32LE(0);
+      if (buf.length < 4 + len) break;
+      try { b.messages.push(JSON.parse(buf.subarray(4, 4 + len).toString('utf8'))); } catch (_) {}
+      buf = buf.subarray(4 + len);
+    }
+  });
+  // 'close', not 'exit': the last message it wrote is read before it counts as gone.
+  child.on('close', (code) => { b.exit = code === null ? 'killed' : code; live.delete(child); });
+  b.send = (obj) => {
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    const head = Buffer.alloc(4); head.writeUInt32LE(body.length, 0);
+    child.stdin.write(Buffer.concat([head, body]));
+  };
+  // The first message of this kind that passes `test`, from `from` on.
+  b.waitFor = async (test, ms = 8000, from = 0) => {
+    const until = Date.now() + ms;
+    for (;;) {
+      const i = b.messages.findIndex((m, idx) => idx >= from && test(m));
+      if (i !== -1) return b.messages[i];
+      if (Date.now() > until || b.exit !== null) return null;
+      await sleep(40);
+    }
+  };
+  b.update = (state, ms, from) => b.waitFor((m) => m.type === 'bridgeUpdate' && m.state === state, ms, from);
+  b.stop = async () => { if (b.exit === null) { try { child.kill(); } catch (_) {} } for (let i = 0; i < 50 && b.exit === null; i++) await sleep(40); };
+  b.log = () => { try { return fs.readFileSync(path.join(dir, 'Pinako', 'pinako-mcp.log'), 'utf8'); } catch (_) { return ''; } };
+  b.state = () => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'Pinako', 'bridge-update.json'), 'utf8')); } catch (_) { return {}; } };
+  return b;
+}
+
+try {
+  // ── 1. Told, not downloaded ───────────────────────────────────────────────
+  console.log('\nA newer Bridge exists');
+  const a = startBridge('a');
+  const first = await a.waitFor((m) => m.type === 'getTree');
+  check('the Bridge speaks first with its version', !!first && first.bridgeVersion === RUNNING, first);
+  check('and says it can update itself, with nothing known yet',
+    !!first && !!first.bridgeUpdate && first.bridgeUpdate.can === true && first.bridgeUpdate.state === 'none' && first.bridgeUpdate.auto === false, first && first.bridgeUpdate);
+  const avail = await a.update('available');
+  check('Pinako is told a newer version exists', !!avail && avail.version === NEWER && avail.can === true, avail);
+  check('nothing was downloaded', srv.dl === 0 && fs.readFileSync(a.target).equals(OLD), { dl: srv.dl });
+
+  // ── 2. Asked: download, check, swap. Busy: stay. Quiet: end. ──────────────
+  console.log('\nPinako asks for it, while an AI app is busy');
+  let pinging = true;
+  const pinger = (async () => {
+    while (pinging) {
+      try { await fetch(`http://127.0.0.1:${a.port}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch (_) {}
+      await sleep(150);
+    }
+  })();
+  a.send({ type: 'bridgeUpdateApply' });
+  const installed = await a.update('installed');
+  check('the Bridge says the new version is in place', !!installed && installed.version === NEWER, installed);
+  check('the new program is where the old one was', fs.readFileSync(a.target).equals(NEW));
+  const aside = fs.readdirSync(a.dir).filter((n) => /^svc\.old-\d+$/.test(n));
+  check('the old program was renamed aside, not deleted', aside.length === 1 && fs.readFileSync(path.join(a.dir, aside[0])).equals(OLD), aside);
+  check('exactly one download', srv.dl === 1, srv.dl);
+  await sleep(3500);   // more than twice the quiet period, with the app still asking
+  check('the Bridge does not end while an AI app is still asking it things', a.exit === null, a.exit);
+  check('and has not said it is restarting', !a.messages.some((m) => m.type === 'bridgeUpdate' && m.state === 'restarting'));
+  pinging = false; await pinger;
+  const quietFrom = Date.now();
+  // Quiet also means the checkout's own host extension (when there is one) has
+  // no work queued, which can take some seconds after a start: wait generously.
+  const restarting = await a.update('restarting', 40_000);
+  for (let i = 0; i < 100 && a.exit === null; i++) await sleep(40);
+  check('once things are quiet it tells Pinako and ends cleanly', !!restarting && restarting.version === NEWER && a.exit === 0, { restarting, exit: a.exit });
+  check('not before the quiet period was over', Date.now() - quietFrom >= 1300, Date.now() - quietFrom);
+  check('the log says why it ended', a.log().includes(`exiting so Bridge ${NEWER} takes over`));
+
+  // ── 3. No restart loop ────────────────────────────────────────────────────
+  console.log('\nAn old Bridge starts after the swap');
+  const a2 = startBridge('a2', { dataDir: a.dir });
+  const hello = await a2.waitFor((m) => m.type === 'getTree');
+  check('it does not claim an update is waiting for a restart', !!hello && hello.bridgeUpdate && hello.bridgeUpdate.state !== 'installed', hello && hello.bridgeUpdate);
+  await sleep(3500);
+  check('and it does not end itself', a2.exit === null, a2.exit);
+  check('the stale record is gone', a2.state().installed === undefined, a2.state());
+  await a2.stop();
+
+  // ── 4. A tampered download ────────────────────────────────────────────────
+  console.log('\nThe download was tampered with');
+  srv.body = Buffer.from(NEW); srv.body[7] ^= 1;
+  const t = startBridge('t');
+  await t.update('available');
+  t.send({ type: 'bridgeUpdateApply' });
+  const failedMsg = await t.update('failed');
+  check('the Bridge says it was refused, and why', !!failedMsg && failedMsg.code === 'HASH_MISMATCH', failedMsg);
+  check('the program is untouched', fs.readFileSync(t.target).equals(OLD));
+  check('nothing is left beside it', fs.readdirSync(t.dir).filter((n) => n.startsWith('svc')).join() === 'svc', fs.readdirSync(t.dir));
+  await sleep(2500);
+  check('the Bridge keeps running', t.exit === null, t.exit);
+  check('the log says the Bridge is unchanged', t.log().includes('The Bridge on this computer is unchanged'));
+  await t.stop();
+  srv.body = NEW;
+
+  // ── 5. Automatically from now on ──────────────────────────────────────────
+  console.log('\n"Automatically from now on"');
+  const u = startBridge('u');
+  await u.waitFor((m) => m.type === 'getTree');
+  const before = srv.dl;
+  u.send({ type: 'bridgeUpdateAuto', on: true });
+  const auto = await u.update('installed');
+  check('it installs without being asked', !!auto && auto.version === NEWER && srv.dl === before + 1 && fs.readFileSync(u.target).equals(NEW), auto);
+  check('the choice is kept for this computer', u.state().auto === true, u.state());
+  check('and Pinako is told the choice is on', u.messages.some((m) => m.type === 'bridgeUpdate' && m.auto === true));
+  await u.stop();
+
+  // ── 6. No keys: off ───────────────────────────────────────────────────────
+  console.log('\nA Bridge with no update keys');
+  const n = startBridge('n', { trust: false });
+  const plain = await n.waitFor((m) => m.type === 'getTree');
+  check('says nothing about updating', !!plain && plain.bridgeUpdate === undefined, plain);
+  const at = n.messages.length;
+  n.send({ type: 'bridgeUpdateApply' });
+  const cannot = await n.waitFor((m) => m.type === 'bridgeUpdate', 4000, at);
+  check('asked anyway, it says it cannot', !!cannot && cannot.can === false && cannot.state === 'none', cannot);
+  check('and touches nothing', fs.readFileSync(n.target).equals(OLD) && !fs.existsSync(path.join(n.dir, 'Pinako', 'bridge-update.json')));
+  await n.stop();
+
+  // ── 7. --diag names the version and the trust ─────────────────────────────
+  console.log('\n--diag');
+  const diag = (env) => spawnSync(process.execPath, [HOST_JS, '--diag'], { env: { ...baseEnv, APPDATA: ROOT, ...env }, encoding: 'utf8', timeout: 60_000 }).stdout.split(/\r?\n/);
+  const d1 = diag({});
+  check('says the version', d1.includes(`version: ${RUNNING}`), d1);
+  check('says it trusts the built-in keys, and which line', d1.includes('update-trust: production (line 1)'), d1);
+  const d2 = diag({ PINAKO_UPDATE_TEST_TRUST: path.join(a.dir, 'test-trust.json') });
+  check('a test trust says so', d2.includes('update-trust: TEST'), d2);
+} finally {
+  for (const c of live) { try { c.kill(); } catch (_) {} }
+  await new Promise((r) => server.close(r));
+  await sleep(300);
+  // Temp folder of this run only; nothing in it is linked anywhere.
+  try { fs.rmSync(ROOT, { recursive: true, force: true }); } catch (_) {}
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);
