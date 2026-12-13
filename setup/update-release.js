@@ -24,6 +24,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SIGN_CONTEXT, MANIFEST_SCHEMA, verifyEnvelope, readRelease, parseVersion, compareVersions } from '../update/manifest.js';
 import { PRODUCTION_TRUST, readTestTrust, trustLineOf } from '../update/trust.js';
 import { checkWindowsSignature } from '../update/authenticode.js';
+import { runStartTest } from '../update/updater.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
@@ -179,6 +180,10 @@ async function cmdSign(args) {
       if (!diag.includes(`version: ${version}`)) die(`${file} is not version ${version} (its --diag says: ${diag.find((l) => l.startsWith('version:')) || 'nothing'}).`);
       const wanted = trustLineOf(trust);
       if (!diag.includes(wanted)) die(`${file} --diag does not say "${wanted}". ${trust.test ? '' : 'A test build must never be published.'}`);
+      // --diag ends early in the program. Started the way the browser starts it
+      // (a spare port, a throwaway folder), it must come up, as every installed
+      // Bridge will also require before it swaps it in.
+      try { await runStartTest(file, 60_000); } catch (e) { die(`${file} did not come up as a Bridge: ${e.message}`); }
     }
     // A Windows build must carry the signing identity installed Bridges demand
     // (windowsSigners), checked the way they check it. Listed without it, every

@@ -7006,7 +7006,7 @@ if (!BRIDGE_URL && !HOOK_NAME) {
       timings: (UPDATE_TRUST.test && UPDATE_TRUST.timings) || undefined,
       // A run from source under a test file replaces a temp file that is not a
       // program, so it cannot be started once. A packaged build always is.
-      ...((!process.pkg && UPDATE_TRUST.test && UPDATE_TRUST.skipSelfTest) ? { selfTest: async () => {} } : {}),
+      ...((!process.pkg && UPDATE_TRUST.test && UPDATE_TRUST.skipSelfTest) ? { selfTest: async () => {}, startTest: async () => {} } : {}),
     });
     if (UPDATE_TRUST.test) log('[update] THIS IS A TEST BUILD: it trusts test keys and a test address. Never publish it.');
     const later = (fn, ms, repeat) => {

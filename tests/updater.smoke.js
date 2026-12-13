@@ -9,7 +9,9 @@ import http from 'node:http';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import tls from 'node:tls';
-import { createUpdater, runSelfTest, stateNames, FAIL_NOTICE_AFTER, trustSystemCertificates } from '../update/updater.js';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createUpdater, runSelfTest, runStartTest, stateNames, FAIL_NOTICE_AFTER, trustSystemCertificates } from '../update/updater.js';
 import { bridgeIsQuiet } from '../update/quiet.js';
 import { readTestTrust, trustLineOf, PRODUCTION_TRUST } from '../update/trust.js';
 import { signerMatches, checkWindowsSignature, readWindowsSignature } from '../update/authenticode.js';
@@ -91,11 +93,12 @@ function fresh(over = {}) {
   fs.writeFileSync(target, OLD);
   Object.assign(srv, { list: listFor(), listStatus: 200, body: NEW, redirectTo: null, declare: null, endless: false, sent: 0, slow: false, closedEarly: 0 });
   srv.hits = { list: 0, dl: 0 };
-  const calls = { selfTest: [], changes: 0, log: [] };
+  const calls = { selfTest: [], startTest: [], changes: 0, log: [] };
   const make = (extra = {}) => createUpdater({
     trust, currentVersion: '1.3.7', targetPath: target, stateDir: path.join(dir, 'state'), platformKey: 'win32-x64',
     log: (m) => calls.log.push(m), onChange: () => { calls.changes++; },
     selfTest: async (file, version) => { calls.selfTest.push({ file, version, bytes: fs.readFileSync(file) }); },
+    startTest: async (file) => { calls.startTest.push({ file, bytes: fs.readFileSync(file), after: calls.selfTest.length }); },
     platform: 'win32',
     ...over, ...extra,
   });
@@ -854,6 +857,51 @@ const refused = async (c, code, { list = false } = {}) => {
   assert.equal(pressed.code, 'BUSY');
   assert.equal(r.installed, true);
   assert.deepEqual(fs.readFileSync(c.target), NEW);
+}
+
+// ── A full start before the swap, not only --diag ───────────────────────────
+// --diag ends early in the program; a build that passed it and then died at a
+// normal start would take every Bridge that installed it down at once.
+{
+  // In the updater: after --diag, on the checked file, before the swap.
+  const c = fresh();
+  assert.equal((await c.up.apply()).installed, true);
+  assert.equal(c.calls.startTest.length, 1);
+  assert.deepEqual(c.calls.startTest[0].bytes, NEW, 'the file that was checked');
+  assert.equal(c.calls.startTest[0].after, 1, 'after --diag');
+  // A build that does not come up is refused, and the old program stays.
+  const d = fresh({ startTest: async () => { const e = new Error('The new build ended while starting (exit 1).'); e.code = 'SELF_TEST_FAILED'; throw e; } });
+  await refused(d, 'SELF_TEST_FAILED');
+
+  // The real one. A program that ends at once, and one that never answers
+  // (stopped when the time is up): both refused.
+  await assert.rejects(runStartTest(process.execPath, 10_000, { args: ['-e', 'process.exit(3)'] }), (e) => e.code === 'SELF_TEST_FAILED' && /exit 3/.test(e.message));
+  // A file that is not a program at all (Windows refuses it on the spot).
+  const junk = path.join(root, 'not-a-program.exe');
+  fs.writeFileSync(junk, 'not a program');
+  await assert.rejects(runStartTest(junk, 5000), { code: 'SELF_TEST_FAILED' });
+  let mute = null;
+  const keep = (file, args, o) => { mute = spawn(file, args, o); return mute; };
+  await assert.rejects(runStartTest(process.execPath, 1500, { args: ['-e', 'setInterval(() => {}, 1000)'], spawnImpl: keep }), (e) => e.code === 'SELF_TEST_FAILED' && /did not come up/.test(e.message));
+  assert.ok(mute.exitCode !== null || mute.signalCode !== null, 'and it was stopped');
+
+  // The Bridge itself, from source: it comes up. It is started with no PINAKO_
+  // setting but its port (a test trust file would point it at the real
+  // program), with every folder it keeps things in inside a throwaway folder,
+  // which is gone afterwards.
+  const HOST_JS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'host.js');
+  const was = process.env.PINAKO_UPDATE_TEST_TRUST;
+  process.env.PINAKO_UPDATE_TEST_TRUST = path.join(root, 'must-not-be-read.json');
+  let seen = null;
+  const watch = (file, args, o) => { seen = o; return spawn(file, args, o); };
+  try {
+    await runStartTest(process.execPath, 45_000, { args: [HOST_JS], spawnImpl: watch });
+  } finally {
+    if (was === undefined) delete process.env.PINAKO_UPDATE_TEST_TRUST; else process.env.PINAKO_UPDATE_TEST_TRUST = was;
+  }
+  assert.deepEqual(Object.keys(seen.env).filter((k) => /^PINAKO_/i.test(k)), ['PINAKO_MCP_PORT']);
+  for (const k of ['APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'HOME']) assert.equal(seen.env[k], seen.cwd, k);
+  assert.ok(path.basename(seen.cwd).startsWith('pinako-start-test-') && !fs.existsSync(seen.cwd), 'the throwaway folder is gone');
 }
 
 // ── The new build must be the same kind of build ────────────────────────────

@@ -16,7 +16,9 @@
  *      identity (update/authenticode.js).
  *   5. Run the new file once with --diag: it must start, say it is the version
  *      the list promised, and be the same kind of build as this one (a released
- *      Bridge never takes a test build).
+ *      Bridge never takes a test build). Then start it the way the browser does,
+ *      on a spare port with a throwaway folder, and it must answer /health
+ *      (runStartTest): --diag ends before most of a normal start.
  *   6. Only then: rename the running program aside and the new one into place
  *      (setup/replace-binary.js). The running process keeps running from the
  *      renamed file; whatever starts next gets the new one.
@@ -39,9 +41,11 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import tls from 'node:tls';
 import { readManifest, allowedUrl, compareVersions, parseVersion, MAX_MANIFEST_BYTES } from './manifest.js';
 import { checkWindowsSignature } from './authenticode.js';
@@ -56,6 +60,7 @@ export const DEFAULT_TIMINGS = Object.freeze({
   downloadIdleMs: 60_000,         // no bytes for this long: give up
   downloadTotalMs: 30 * 60_000,
   selfTestMs: 90_000,             // a virus scanner can hold a fresh program for a while
+  startTestMs: 45_000,            // the full start after it (runStartTest); it has been scanned by then
   lockStaleMs: 45 * 60_000,
   // An installer swapping the program leaves its path empty for a moment (up
   // to a few seconds while a scanner holds the new file). Only a path empty for
@@ -274,6 +279,73 @@ export function runSelfTest(file, version, timeoutMs, trustLine, run = execFile)
 }
 
 /**
+ * Start the new program the way the browser does, but on a spare port and with
+ * a throwaway folder for everything it keeps, and ask whether it is up
+ * (/health). `--diag` ends early in the program, before most of what a normal
+ * start does; a build that passed it and then died at a normal start would take
+ * every Bridge that installed it down at once. It is stopped as soon as it
+ * answers. Nothing the person has is touched: every folder the Bridge keeps
+ * things in points into the throwaway folder, the port is its own, and no
+ * PINAKO_ setting reaches it but the port (a test's trust file would otherwise
+ * point the started copy at the real program). `args` are only for a run
+ * from source (`node host.js`).
+ */
+export async function runStartTest(file, timeoutMs, { args = [], spawnImpl = spawn, freePortImpl = freePort } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pinako-start-test-'));
+  const port = await freePortImpl();
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) if (!/^PINAKO_/i.test(k)) env[k] = v;
+  Object.assign(env, { APPDATA: home, LOCALAPPDATA: home, USERPROFILE: home, HOME: home, XDG_DATA_HOME: home, XDG_CONFIG_HOME: home, PINAKO_MCP_PORT: String(port) });
+  let ended = null;
+  let child = null;
+  try {
+    try {
+      child = spawnImpl(file, args, { env, cwd: home, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+    } catch (e) {
+      throw refusal('SELF_TEST_FAILED', `The new build did not start (${e.code || e.message}).`);
+    }
+    child.on('error', (e) => { ended = e.code || e.message; });
+    child.on('exit', (code, signal) => { ended = code === null ? (signal || 'stopped') : `exit ${code}`; });
+    const until = Date.now() + timeoutMs;
+    for (;;) {
+      if (ended !== null) throw refusal('SELF_TEST_FAILED', `The new build ended while starting (${ended}).`);
+      if (await answersHealth(port)) return;
+      if (Date.now() > until) throw refusal('SELF_TEST_FAILED', 'The new build started but did not come up.');
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  } finally {
+    if (child && ended === null) {
+      try { child.kill(); } catch (_) {}
+      for (let i = 0; i < 50 && ended === null; i++) await new Promise((r) => setTimeout(r, 100));
+    }
+    // The throwaway folder this function made; nothing in it is linked anywhere.
+    for (let i = 0; i < 5; i++) {
+      try { fs.rmSync(home, { recursive: true, force: true }); break; } catch (_) { await new Promise((r) => setTimeout(r, 200)); }
+    }
+  }
+}
+
+async function answersHealth(port) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) });
+    if (!res.ok) return false;
+    const body = await res.json();
+    return !!body && body.ok === true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// A port nobody is listening on, on this computer only.
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+  });
+}
+
+/**
  * opts:
  *   trust           update/trust.js (or a test's own)
  *   currentVersion  the running Bridge's version
@@ -283,7 +355,7 @@ export function runSelfTest(file, version, timeoutMs, trustLine, run = execFile)
  *   log(msg)
  *   autoDefault     install without asking when the person has not chosen (false)
  *   onChange()      called whenever status() would answer differently
- *   Test seams: fetchImpl, selfTest, checkSignature, swap, now, timings,
+ *   Test seams: fetchImpl, selfTest, startTest, checkSignature, swap, now, timings,
  *   platform, startedAt (when this process started)
  */
 export function createUpdater(opts) {
@@ -294,6 +366,7 @@ export function createUpdater(opts) {
     onChange = () => {},
     fetchImpl = (...a) => fetch(...a),
     selfTest = runSelfTest,
+    startTest = runStartTest,
     checkSignature = checkWindowsSignature,
     swap = swapIn,
     now = Date.now,
@@ -795,6 +868,7 @@ export function createUpdater(opts) {
       if (platform !== 'win32') fs.chmodSync(staged, 0o755);
 
       await selfTest(staged, up.version, timings.selfTestMs, trustLineOf(trust));
+      await startTest(staged, timings.startTestMs);
 
       switchStillOn();            // the last moment the switch can stop an automatic try
       swap(targetPath, staged);   // throws with the old program back in place
