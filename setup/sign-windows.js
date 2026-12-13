@@ -11,8 +11,9 @@
  * identity (update/authenticode.js). So once the list is filled in, an
  * unsigned Windows build must never be released: every Bridge would refuse it.
  * After signing, the file is put through the Bridge's OWN check, with the
- * signers the build trusts: a build that an installed Bridge would refuse
- * fails here, not on people's computers.
+ * signers the build trusts, and must carry a timestamp: a build that an
+ * installed Bridge would refuse, today or in three days when the signing
+ * certificate has run out, fails here and not on people's computers.
  *
  * NOTHING ABOUT THE SIGNING ACCOUNT IS IN THIS REPO (it is public). The
  * plug-in reads the account, the profile and the region from a small file
@@ -104,7 +105,7 @@ export async function signAndCheck(file, signers, tools, { run = execFileSync, c
       pause(retryAfterMs);
     }
   }
-  const verdict = await check(file, signers);
+  const verdict = await check(file, signers, { requireTimestamp: true });
   if (!verdict || verdict.ok !== true) {
     throw new Error(`${path.basename(file)} was signed, but an installed Bridge would refuse it (${(verdict && verdict.code) || 'no answer'}): `
       + `${(verdict && verdict.message) || 'Windows could not be asked.'} If the signing profile was made again, its identity number changed: `

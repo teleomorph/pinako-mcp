@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { powershellPath } from '../update/authenticode.js';
 
 const RENAME_TRIES = 15;
 const DELETE_TRIES = 10;
@@ -138,10 +139,13 @@ function ourPids(file) {
     }
     return out;
   }
-  // Windows: name and path are asked for by PowerShell. macOS: ps gives the
-  // full path as comm. One "<pid> <path>" line each.
+  // Windows: name and path are asked for by PowerShell, started by its FULL
+  // path: a bare "powershell.exe" is looked for in the current folder first,
+  // and an installer is usually started from Downloads, where any web page can
+  // leave a file of that name. macOS: ps gives the full path as comm. One
+  // "<pid> <path>" line each.
   const r = process.platform === 'win32'
-    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    ? spawnSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command',
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-Object { \"$($_.Id) $($_.Path)\" }"],
       { encoding: 'utf8', timeout: 30_000, windowsHide: true })
     : spawnSync('ps', ['-axo', 'pid=,comm='], { encoding: 'utf8', timeout: 30_000 });

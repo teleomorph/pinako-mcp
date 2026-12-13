@@ -62,14 +62,15 @@ const signers = [{ eku: '1.3.6.1.4.1.311.97.1.2.3.4', rootThumbprint: 'AB' }];
   const asked = [];
   await signAndCheck('a.exe', signers, tools, {
     run: (file, args) => { calls.push([file, args]); },
-    check: async (file, s) => { asked.push([file, s]); return { ok: true }; },
+    check: async (file, s, o) => { asked.push([file, s, o]); return { ok: true }; },
     pause: () => {},
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], 'signtool.exe');
   assert.equal(calls[0][1][calls[0][1].length - 1], 'a.exe');
   // The check is the one an installed Bridge runs, with the signers this build trusts.
-  assert.deepEqual(asked, [['a.exe', signers]]);
+  // and with a timestamp, without which the signature ends in three days.
+  assert.deepEqual(asked, [['a.exe', signers, { requireTimestamp: true }]]);
 }
 // One more try after a pause, then the build fails with what SignTool said.
 {

@@ -27,6 +27,13 @@ import { readOrCreateToken, rotateToken, buildMcpUrl, TOKEN_PATH } from './token
 // (generates setup/_service-embedded.js before running esbuild)
 import { serviceExeBase64 } from './_service-embedded.js';
 
+// Windows looks for a bare program name ("cmd", "reg", "clip", "claude") in the
+// CURRENT folder before anywhere else, and so does cmd for what it is asked to
+// run. An installer is usually started from Downloads, where any web page can
+// leave a file. This is Windows's own switch for "never the current folder";
+// every program started from here inherits it.
+if (process.platform === 'win32') process.env.NoDefaultCurrentDirectoryInExePath = '1';
+
 // ─── Terminal colors (no deps — just ANSI codes) ──────────────────────────────
 const c = {
   reset:  '\x1b[0m',

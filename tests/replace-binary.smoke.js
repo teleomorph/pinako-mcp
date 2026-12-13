@@ -130,4 +130,25 @@ assert.equal(wizard.step, 3);
 assert.ok(node('btn-back').classList.set.has('hidden'));
 
 fs.rmSync(dir, { recursive: true, force: true });
+// ── A program of the same name in the current folder is never the one started ──
+// An installer is often started from the Downloads folder, and Windows looks
+// for a bare program name in the current folder first. So the process list is
+// asked for by PowerShell's full path. Here a file named powershell.exe that is
+// not a program sits in the current folder: were it the one started, the start
+// would fail and nobody could say what is running (false).
+if (process.platform === 'win32') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinako-planted-'));
+  fs.writeFileSync(path.join(dir, 'powershell.exe'), 'not a program');
+  const was = process.cwd();
+  // A computer can be set never to look in the current folder (this switch);
+  // most are not, so the test runs the way most computers are.
+  const sw = process.env.NoDefaultCurrentDirectoryInExePath;
+  delete process.env.NoDefaultCurrentDirectoryInExePath;
+  process.chdir(dir);
+  try { assert.equal(stopProcesses(path.join(dir, 'svc.exe')), true, 'the real PowerShell answered, not the file in the current folder'); }
+  finally { process.chdir(was); if (sw !== undefined) process.env.NoDefaultCurrentDirectoryInExePath = sw; }
+  fs.unlinkSync(path.join(dir, 'powershell.exe'));
+  fs.rmdirSync(dir);
+}
+
 console.log('replace-binary: all checks passed');

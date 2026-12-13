@@ -947,6 +947,18 @@ const refused = async (c, code, { list = false } = {}) => {
   assert.equal((await checkWindowsSignature('x', pin, { run: dead })).code, 'SIGNATURE_UNREADABLE');
   const junk = (file, args, o, cb) => cb(null, 'not json');
   assert.equal((await checkWindowsSignature('x', pin, { run: junk })).code, 'SIGNATURE_UNREADABLE');
+  // Signed by Pinako but without a timestamp: Valid today, not in three days
+  // when the certificate has run out. The release side refuses it
+  // (requireTimestamp); an installed Bridge goes by what Windows says now.
+  const says = (o) => (file, args, opts, cb) => cb(null, JSON.stringify({ status: 'Valid', ekus: found.ekus, root: 'AABBCC', ...o }));
+  assert.equal((await checkWindowsSignature('x', pin, { run: says({ timestamped: false }) })).ok, true);
+  assert.equal((await checkWindowsSignature('x', pin, { run: says({ timestamped: false }), requireTimestamp: true })).code, 'CODE_SIGNATURE_NOT_TIMESTAMPED');
+  assert.equal((await checkWindowsSignature('x', pin, { run: says({}), requireTimestamp: true })).code, 'CODE_SIGNATURE_NOT_TIMESTAMPED', 'no word about it is not a yes');
+  assert.equal((await checkWindowsSignature('x', pin, { run: says({ timestamped: true }), requireTimestamp: true })).ok, true);
+  // PowerShell is started by its full path, never by a bare name.
+  let sawProgram = '';
+  await readWindowsSignature('x', { run: (file, args, o, cb) => { sawProgram = file; cb(null, '{}'); } });
+  assert.ok(path.isAbsolute(sawProgram) && /powershell\.exe$/i.test(sawProgram));
   // The file's path is never part of the command text.
   let sawArgs = null, sawEnv = null;
   await readWindowsSignature('C:\\a b\\"; calc; ".exe', { run: (file, args, o, cb) => { sawArgs = args; sawEnv = o.env; cb(null, '{"status":"NotSigned","ekus":[],"root":""}'); } });

@@ -34,15 +34,17 @@ const SCRIPT = [
   '  [void]$chain.Build($c)',
   '  if ($chain.ChainElements.Count -gt 0) { $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint }',
   '}',
-  "@{ status = [string]$s.Status; ekus = $ekus; root = [string]$root } | ConvertTo-Json -Compress",
+  "@{ status = [string]$s.Status; ekus = $ekus; root = [string]$root; timestamped = [bool]$s.TimeStamperCertificate } | ConvertTo-Json -Compress",
 ].join('; ');
 
-function powershellPath() {
+// The full path, never the bare name: Windows looks for a bare program name in
+// the current folder before anywhere else.
+export function powershellPath() {
   const root = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
   return path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
-/** What Windows says about the file: { status, ekus: [], root } or null. */
+/** What Windows says about the file: { status, ekus: [], root, timestamped } or null. */
 export function readWindowsSignature(file, { timeoutMs = 60_000, run = execFile } = {}) {
   return new Promise((resolve) => {
     run(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', SCRIPT], {
@@ -54,7 +56,7 @@ export function readWindowsSignature(file, { timeoutMs = 60_000, run = execFile 
         const o = JSON.parse(String(stdout).trim());
         if (!o || typeof o.status !== 'string') return resolve(null);
         const ekus = Array.isArray(o.ekus) ? o.ekus.filter((e) => typeof e === 'string') : (typeof o.ekus === 'string' ? [o.ekus] : []);
-        resolve({ status: o.status, ekus, root: typeof o.root === 'string' ? o.root : '' });
+        resolve({ status: o.status, ekus, root: typeof o.root === 'string' ? o.root : '', timestamped: o.timestamped === true });
       } catch (_) { resolve(null); }
     });
   });
@@ -70,11 +72,23 @@ export function signerMatches(found, signers) {
     && root === s.rootThumbprint.toUpperCase());
 }
 
-/** { ok: true } or { ok: false, code, message }. */
+/**
+ * { ok: true } or { ok: false, code, message }.
+ *
+ * opts.requireTimestamp: THE RELEASE SIDE asks for it (setup/sign-windows.js,
+ * setup/update-release.js). The signing certificates live three days; without
+ * a timestamp a signature is Valid today and stops being so when they run out,
+ * so a build signed without one would pass every check at release and be
+ * refused by every installed Bridge three days later. An installed Bridge does
+ * not ask for it: what Windows calls Valid at that moment is what it goes by.
+ */
 export async function checkWindowsSignature(file, signers, opts) {
   const found = await readWindowsSignature(file, opts);
   if (!found) return { ok: false, code: 'SIGNATURE_UNREADABLE', message: 'Windows could not check who signed the download.' };
   if (found.status !== 'Valid') return { ok: false, code: 'CODE_SIGNATURE_BAD', message: `The download is not properly signed (${found.status}).` };
   if (!signerMatches(found, signers)) return { ok: false, code: 'CODE_SIGNER_WRONG', message: 'The download is signed, but not by Pinako.' };
+  if (opts && opts.requireTimestamp === true && found.timestamped !== true) {
+    return { ok: false, code: 'CODE_SIGNATURE_NOT_TIMESTAMPED', message: 'The file is signed but carries no timestamp, so its signature ends with the three-day certificate.' };
+  }
   return { ok: true };
 }

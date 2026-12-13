@@ -185,7 +185,7 @@ async function cmdSign(args) {
     // Bridge would download the build and refuse it.
     if (key.startsWith('win32-') && Array.isArray(trust.windowsSigners) && trust.windowsSigners.length > 0) {
       if (process.platform !== 'win32') die(`${file} must carry Pinako's Windows signature, and only a Windows computer can check that. Sign the list there.`);
-      const sig = await checkWindowsSignature(file, trust.windowsSigners);
+      const sig = await checkWindowsSignature(file, trust.windowsSigners, { requireTimestamp: true });
       if (!sig || sig.ok !== true) {
         die(`${file} does not carry the Windows signature installed Bridges demand (${(sig && sig.code) || 'no answer'}): ${(sig && sig.message) || ''} Build it with setup/build.js, without --no-sign, and sign the list again.`);
       }
