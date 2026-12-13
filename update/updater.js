@@ -143,7 +143,16 @@ function writeFileWhole(file, text) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const fd = fs.openSync(tmp, 'w');
-    try { fs.writeSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    try {
+      // Every byte, or nothing is renamed in: a short write must not become the file.
+      const buf = Buffer.from(text, 'utf8');
+      for (let off = 0; off < buf.length;) {
+        const n = fs.writeSync(fd, buf, off, buf.length - off);
+        if (!(n > 0)) throw new Error('short write');
+        off += n;
+      }
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
   } catch (_) {
     try { fs.unlinkSync(tmp); } catch (_) {}
     return false;
@@ -183,21 +192,30 @@ const writeStateFile = (file, state) => writeFileWhole(file, JSON.stringify(stat
 // default). A file that is there but cannot be read, or does not hold a plain
 // true or false, is UNKNOWN, and unknown is "off" for anything that would
 // install by itself.
+// `rev` is what the file said, to tell later whether anyone saved since: the
+// text itself, 'missing', or null when it could not be read (no telling).
 function readSwitchFile(file) {
   const r = readText(file);
-  if (r.missing) return { kind: 'missing' };
-  if (r.error) return { kind: 'unknown', why: r.error };
+  if (r.missing) return { kind: 'missing', rev: 'missing' };
+  if (r.error) return { kind: 'unknown', why: r.error, rev: null };
   try {
     const o = JSON.parse(r.text);
-    if (isObj(o) && typeof o.auto === 'boolean') return { kind: 'ok', auto: o.auto, at: Number.isFinite(o.at) ? o.at : 0 };
+    if (isObj(o) && typeof o.auto === 'boolean') return { kind: 'ok', auto: o.auto, at: Number.isFinite(o.at) ? o.at : 0, rev: r.text };
   } catch (_) {}
-  return { kind: 'unknown', why: 'it does not say on or off' };
+  return { kind: 'unknown', why: 'it does not say on or off', rev: r.text };
 }
 
 const pidAlive = (pid) => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 };
+
+// The newer of two versions; '' when neither is one.
+function newestOf(a, b) {
+  if (!parseVersion(a)) return parseVersion(b) ? b : '';
+  if (!parseVersion(b)) return a;
+  return compareVersions(a, b) >= 0 ? a : b;
+}
 
 const samePath = (a, b, platform) => {
   const norm = (p) => { const r = path.resolve(String(p)); return platform === 'win32' ? r.toLowerCase() : r; };
@@ -277,13 +295,20 @@ export function createUpdater(opts) {
   let busy = false;
   let manualNow = false;         // the try in flight is one the person asked for
   let stopAuto = null;           // ends an automatic download when the switch goes off
-  let unsavedSwitch = null;      // { on, at }: the person's switch, when it could not be written yet
+  // An "off" set here that could not be written yet: { at, seen }, `seen` being
+  // what the switch file said when it was set (its `rev`). Only an "off" is ever
+  // kept: an "on" that could not be saved is not, so it can never land later
+  // over a choice made since.
+  let unsavedOff = null;
   let installedHere = null;      // this process's own install, in case the state file could not take it
   // What this process last learned, kept also when the state file could not
   // take it (a read-only file must not mean a fresh fetch, or a fresh 90 MB
   // download of a failing build, on every tick).
   let memFail = { version: '', count: 0, at: NaN };
-  const mem = { checkAt: NaN, tryAt: NaN, available: null };
+  // highestSeen: the newest version any list has shown THIS process. It only
+  // grows, so it is always kept, written or not: a notes file that cannot take
+  // it must not let a replayed older list through.
+  const mem = { checkAt: NaN, tryAt: NaN, available: null, highestSeen: '' };
   let stateTrouble = '';
   let switchTrouble = '';
   let missingSince = null;       // when this process first found no program at the path
@@ -340,36 +365,25 @@ export function createUpdater(opts) {
    * { saved, effective }. `saved` is what is kept for this computer (what
    * Pinako is shown, and what every Bridge process goes by). `effective` is
    * what THIS process goes by for anything automatic: the saved choice, and
-   * also "off" while a switch set here could not be written yet. An unsaved
-   * "on" turns nothing on until it is saved; an unsaved "off" holds at once.
-   * An unsaved choice gives way to a newer one saved since (another browser's).
+   * also "off" while an "off" set here could not be written yet.
+   *
+   * The unsaved "off" gives way as soon as the switch file says something other
+   * than it said when the "off" was set: someone saved a choice since (another
+   * browser's). That is judged by what the file says, never by the clock. A
+   * file that cannot be read tells nothing, and the "off" holds; if it could
+   * not be read when the "off" was set, the first clear look is the baseline.
    */
   function switchNow() {
     const sw = readSwitch();
-    if (unsavedSwitch && sw.kind === 'ok' && sw.at > unsavedSwitch.at) {
-      log(`[update] the switch set here (${unsavedSwitch.on ? 'on' : 'off'}) was never saved, and a newer choice (${sw.auto ? 'on' : 'off'}) has been saved since: that one stands.`);
-      unsavedSwitch = null;
+    if (unsavedOff && sw.rev !== null) {
+      if (unsavedOff.seen === null) unsavedOff.seen = sw.rev;
+      else if (sw.rev !== unsavedOff.seen) {
+        log(`[update] the "off" set here was never saved, and another choice (${sw.kind === 'ok' ? (sw.auto ? 'on' : 'off') : 'unreadable'}) has been saved since: that one stands.`);
+        unsavedOff = null;
+      }
     }
     const saved = sw.kind === 'missing' ? autoDefault === true : (sw.kind === 'ok' && sw.auto);
-    return { saved, effective: saved && (!unsavedSwitch || unsavedSwitch.on) };
-  }
-
-  /**
-   * Write the switch set here. `fresh`: the person just set it, so it is the
-   * newest choice there is. Otherwise (a retry) it is written only if no newer
-   * choice has been saved since. True when nothing is left unsaved.
-   */
-  function saveSwitch(fresh = false) {
-    if (!unsavedSwitch) return true;
-    if (!fresh) switchNow();      // drops it when a newer choice was saved
-    if (!unsavedSwitch) { try { onChange(); } catch (_) {} return true; }
-    const choice = unsavedSwitch;
-    if (!writeFileWhole(switchPath, JSON.stringify({ auto: choice.on, at: choice.at }))) return false;
-    unsavedSwitch = null;
-    switchTrouble = '';
-    if (!fresh) log(`[update] the switch (${choice.on ? 'on' : 'off'}) is saved now.`);
-    try { onChange(); } catch (_) {}
-    return true;
+    return { saved, effective: saved && !unsavedOff, readable: sw.rev !== null };
   }
 
   // Shown, never acted on. What this process learned last, if that is newer
@@ -519,7 +533,7 @@ export function createUpdater(opts) {
     for (const url of trust.manifestUrls) {
       try {
         const bytes = await fetchManifest(url);
-        const r = readManifest(bytes, { trust, currentVersion, platformKey, highestSeen: before.highestSeen });
+        const r = readManifest(bytes, { trust, currentVersion, platformKey, highestSeen: newestOf(before.highestSeen, mem.highestSeen) });
         if (r.ok) { verdict = r; break; }
         lastFailure = r;
         log(`[update] list refused (${r.code}): ${r.message}`);
@@ -536,29 +550,33 @@ export function createUpdater(opts) {
       done();
       return lastFailure;
     }
+    // The version this list carries, whatever it offers: also one this Bridge
+    // cannot take by itself (the installer must, or there is no build for this
+    // computer), or one at or below the running version.
+    const seen = verdict.update ? verdict.update.version : verdict.version;
     // The newest version seen is read again at the moment of writing: another
     // Bridge process may have been shown a newer one while this one fetched.
+    // Every list is held to it, not only one that offers a build: an older list
+    // must not clear what is on offer, nor count as a fresh check.
     let looked = false;
     let stepBack = '';
     const wrote = patchState((s) => {
       looked = true;
-      if (verdict.update && parseVersion(s.highestSeen) && compareVersions(verdict.update.version, s.highestSeen) < 0) {
-        stepBack = s.highestSeen;
+      const newest = newestOf(s.highestSeen, mem.highestSeen);
+      if (parseVersion(seen) && newest && compareVersions(seen, newest) < 0) {
+        stepBack = newest;
         return false;
       }
       s.lastCheckAt = t;
       delete s.lastTryAt;
-      // The newest version this computer has been shown, also when this Bridge
-      // cannot take it by itself (the installer must, or there is no build for
-      // this computer): an older list replayed later is still a step back.
-      const seen = verdict.update ? verdict.update.version : verdict.version;
       if (parseVersion(seen) && (!parseVersion(s.highestSeen) || compareVersions(seen, s.highestSeen) > 0)) s.highestSeen = seen;
       if (verdict.update) s.available = { version: verdict.update.version, published: verdict.update.published };
       else delete s.available;
       return true;
     }, { person: manualNow });
+    if (parseVersion(seen)) mem.highestSeen = newestOf(mem.highestSeen, seen);
     if (stepBack) {
-      log(`[update] list refused (ROLLBACK): it offers ${verdict.update.version}, and this computer has since been shown ${stepBack}.`);
+      log(`[update] list refused (ROLLBACK): it is for ${seen}, and this computer has since been shown ${stepBack}.`);
       done();
       return { ok: false, code: 'ROLLBACK', message: 'The update list is older than one this computer has already seen.' };
     }
@@ -816,22 +834,46 @@ export function createUpdater(opts) {
   }
 
   /**
-   * The person's switch. Written to its own file at once; if that cannot be
-   * done, this process keeps to it (an "off" at once, an "on" once saved),
-   * tries again on every retrySwitch(), and Pinako is shown what is saved, so
-   * a choice that did not stick is seen not to.
+   * The person's switch, written to its own file at once. Pinako is shown what
+   * is saved, so a choice that did not stick is seen not to. If it cannot be
+   * written: an "off" still holds in this process at once and is written on a
+   * later retrySwitch(); an "on" is not kept at all (nothing turns on unless it
+   * is saved, and the person sees the box go back and can set it again).
    */
   function setAuto(on) {
-    unsavedSwitch = { on: on === true, at: now() };
-    if (!saveSwitch(true)) {
-      log(`[update] the switch (${on === true ? 'on' : 'off'}) could not be saved to ${names.switch}. This process keeps to it and tries again every few seconds; Pinako is shown what is saved.`);
+    const before = readSwitch();
+    unsavedOff = null;            // the person's newest choice replaces any older unsaved one
+    const at = now();
+    if (writeFileWhole(switchPath, JSON.stringify({ auto: on === true, at }))) {
+      switchTrouble = '';
+    } else if (on === true) {
+      log(`[update] the switch (on) could not be saved to ${names.switch}. It is not kept: nothing turns on unless it is saved. Pinako is shown what is saved.`);
+    } else {
+      unsavedOff = { at, seen: before.rev };
+      log(`[update] the switch (off) could not be saved to ${names.switch}. This process keeps to it and tries again every few seconds; Pinako is shown what is saved.`);
     }
     if (!switchNow().effective && busy && !manualNow && stopAuto) { try { stopAuto(); } catch (_) {} }
     try { onChange(); } catch (_) {}
   }
 
-  /** Called on the host's short poll: write a switch that could not be written yet. */
-  function retrySwitch() { return saveSwitch(false); }
+  /**
+   * Called on the host's short poll: write an "off" that could not be written
+   * yet, unless someone saved a choice since (then theirs stands). Not while
+   * the file cannot be read: nothing installs by itself meanwhile anyway. True
+   * when nothing is left unsaved.
+   */
+  function retrySwitch() {
+    if (!unsavedOff) return true;
+    const sw = switchNow();       // drops it when another choice has been saved since
+    if (!unsavedOff) { try { onChange(); } catch (_) {} return true; }
+    if (!sw.readable) return false;
+    if (!writeFileWhole(switchPath, JSON.stringify({ auto: false, at: unsavedOff.at }))) return false;
+    unsavedOff = null;
+    switchTrouble = '';
+    log('[update] the switch (off) is saved now.');
+    try { onChange(); } catch (_) {}
+    return true;
+  }
 
   /**
    * What Pinako is told. state:

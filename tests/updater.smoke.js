@@ -316,6 +316,18 @@ const refused = async (c, code, { list = false } = {}) => {
   srv.list = listFor({ version: '1.3.9' });
   await refused(c, 'ROLLBACK', { list: true });
 }
+// A replayed list at or below the running version is a step back too: it must
+// not clear the newer version on offer, nor count as a fresh check.
+{
+  const c = fresh();
+  await c.up.check();                                   // 1.3.9 seen, and on offer
+  srv.list = listFor({ version: '1.3.6' });             // genuine, signed, older than the running 1.3.7
+  c.setState((s) => { delete s.lastCheckAt; });
+  const r = await c.up.check();
+  assert.equal(r.ok, false); assert.equal(r.code, 'ROLLBACK');
+  assert.equal(c.state().available.version, '1.3.9', 'what is on offer stays');
+  assert.equal(c.state().lastCheckAt, undefined, 'not counted as a fresh check');
+}
 
 // ── The second address is used when the first is down ───────────────────────
 {
@@ -608,29 +620,54 @@ const refused = async (c, code, { list = false } = {}) => {
   assert.equal(e.up.status().auto, false);
   assert.equal(e.make().status().auto, false);
 
-  // An unsaved "on" turns nothing on until it is saved.
+  // An "on" that cannot be saved is not kept: nothing turns on, and it never
+  // lands later (the person saw the box go back to "off"; a choice made since,
+  // in another browser, must not be written over by it).
   const f = fresh({ now: () => clock });
   f.up.setAuto(false);
   blockWrites(f.switchFile);
   clock += 1000;
   f.up.setAuto(true);
+  assert.ok(f.calls.log.some((m) => m.includes('(on) could not be saved') && m.includes('not kept')));
   await f.up.tick();
   assert.equal(srv.hits.dl, 0); f.untouched();
   assert.equal(f.up.status().auto, false);
-
-  // Another browser saves a NEWER choice meanwhile: the unsaved one gives way,
-  // and is never written over it.
   unblockWrites(f.switchFile);
+  assert.equal(f.up.retrySwitch(), true, 'nothing is left to write');
+  assert.equal(f.sw().auto, false, 'the unsaved "on" never lands');
+
+  // An unsaved "off" gives way only to a choice saved since, judged by what the
+  // switch file says, never by the clock: here the clock is set back an hour,
+  // so the saved "on" looks newer than the "off", and the "off" still holds.
+  const g = fresh({ autoDefault: true, now: () => clock });
+  g.up.setAuto(true);
+  blockWrites(g.switchFile);
+  clock -= 3600_000;
+  g.up.setAuto(false);
+  await g.up.tick();
+  assert.equal(srv.hits.dl, 0, 'the unsaved "off" holds'); g.untouched();
+  // Another browser saves "on" since: that one stands, and is not written over.
+  unblockWrites(g.switchFile);
   clock += 1000;
-  const g = f.make();          // the other browser's Bridge
-  g.setAuto(false);
-  assert.equal(f.up.retrySwitch(), true);
-  assert.equal(f.sw().auto, false, 'the newer saved "off" stands');
-  assert.equal(f.sw().at, clock);
-  assert.ok(f.calls.log.some((m) => m.includes('has been saved since: that one stands')));
-  await f.up.tick();
-  assert.equal(srv.hits.dl, 0); f.untouched();
-  // (An unsaved choice that IS newer is written: the "off" case above.)
+  g.make().setAuto(true);
+  assert.equal(g.up.retrySwitch(), true);
+  assert.equal(g.sw().auto, true, 'the choice saved since stands');
+  assert.equal(g.sw().at, clock);
+  assert.ok(g.calls.log.some((m) => m.includes('has been saved since: that one stands')));
+}
+
+// ── A short write is finished, never renamed in half done ──────────────────
+{
+  const c = fresh();
+  const real = fs.writeSync;
+  let cut = false;
+  fs.writeSync = (fd, buf, off, len, ...rest) => {
+    if (!cut && typeof buf !== 'string' && len > 4) { cut = true; return real(fd, buf, off, 4); }
+    return real(fd, buf, off, len, ...rest);
+  };
+  try { c.up.setAuto(false); } finally { fs.writeSync = real; }
+  assert.equal(cut, true, 'the first write was cut short');
+  assert.equal(c.sw() && c.sw().auto, false, 'and the whole file was written');
 }
 
 // ── What this process knows, when the shared notes cannot keep it ───────────
@@ -656,6 +693,17 @@ const refused = async (c, code, { list = false } = {}) => {
   assert.deepEqual(srv.hits, { list: 2, dl: 1 }, 'held back by what this process remembers');
   d.untouched();
   unblockWrites(d.stateFile);
+
+  // Nor does it forget the newest version it has seen: a replayed older list
+  // (still newer than the running build) is a step back, not an install.
+  const e = fresh();
+  blockWrites(e.stateFile);
+  srv.list = listFor({ version: '1.4.0' });
+  assert.equal((await e.up.check({ force: true })).update.version, '1.4.0');
+  assert.deepEqual(e.state(), {}, 'nothing could be written');
+  srv.list = listFor({ version: '1.3.9' });
+  await refused(e, 'ROLLBACK', { list: true });
+  unblockWrites(e.stateFile);
 }
 
 // ── A check that ends late does not wipe what an install is doing ───────────

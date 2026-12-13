@@ -148,10 +148,13 @@ export function readRelease(payload, ctx) {
   if (!offered || !running) return fail('BAD_VERSION', 'The update list carries no usable version.');
   if (offered[0] !== running[0]) return fail('WRONG_LINE', 'The update list is for another release line.');
 
-  if (compareVersions(m.version, currentVersion) <= 0) return { ok: true, update: null, reason: 'UP_TO_DATE' };
+  // Older than a list this computer has already seen: refused whatever it
+  // offers, also nothing (a replayed list at or below the running version must
+  // not clear what is on offer, nor count as a fresh check).
   if (highestSeen && parseVersion(highestSeen) && compareVersions(m.version, highestSeen) < 0) {
     return fail('ROLLBACK', 'The update list is older than one this computer has already seen.');
   }
+  if (compareVersions(m.version, currentVersion) <= 0) return { ok: true, update: null, reason: 'UP_TO_DATE', version: m.version };
   if (m.minFrom !== undefined) {
     if (!parseVersion(m.minFrom)) return fail('BAD_VERSION', 'The update list carries no usable version.');
     // This Bridge is too old to take the update by itself: the installer must do it.
