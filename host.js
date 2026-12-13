@@ -26,7 +26,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import pkg from './package.json' with { type: 'json' };
 import { PINAKO_ICONS } from './icons.js';
-import { createUpdater } from './update/updater.js';
+import { createUpdater, trustSystemCertificates } from './update/updater.js';
 import { bridgeIsQuiet } from './update/quiet.js';
 import { PRODUCTION_TRUST, readTestTrust, trustLineOf, platformKey as updatePlatformKey } from './update/trust.js';
 
@@ -6988,6 +6988,12 @@ function _selfUpdatePoll() {
 if (!BRIDGE_URL && !HOOK_NAME) {
   const target = process.pkg ? process.execPath : (UPDATE_TRUST.test ? UPDATE_TRUST.targetPath : '');
   if (target && Array.isArray(UPDATE_TRUST.keys) && UPDATE_TRUST.keys.length > 0) {
+    // Before the first check: a virus scanner or company proxy that re-signs
+    // HTTPS is trusted by the computer, and so, from here on, by this process.
+    const sysCerts = trustSystemCertificates();
+    log(sysCerts >= 0
+      ? `[update] HTTPS also trusts this computer's own certificate list (${sysCerts} not in Node's own).`
+      : "[update] HTTPS trusts Node's own certificate list only: this Node cannot read the computer's.");
     _updater = createUpdater({
       trust: UPDATE_TRUST,
       currentVersion: pkg.version,

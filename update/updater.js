@@ -42,6 +42,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
+import tls from 'node:tls';
 import { readManifest, allowedUrl, compareVersions, parseVersion, MAX_MANIFEST_BYTES } from './manifest.js';
 import { checkWindowsSignature } from './authenticode.js';
 import { trustLineOf } from './trust.js';
@@ -230,6 +231,28 @@ function hashFile(file) {
     s.on('data', (c) => h.update(c));
     s.on('end', () => resolve(h.digest('hex')));
   });
+}
+
+/**
+ * Trust this computer's own list of certificate authorities as well as the one
+ * Node carries, for every HTTPS connection this process makes from now on.
+ * A virus scanner or a company proxy that re-signs HTTPS puts its own root in
+ * the computer's list; with Node's alone, the release list could never be read
+ * behind one. Nothing here rests on HTTPS (the list is signed, the file is
+ * checked against it), so trusting what the computer trusts gives nothing
+ * away. Call once, before the first connection. Returns how many were added,
+ * or -1 when this Node cannot (it needs 24.5 or later).
+ */
+export function trustSystemCertificates(tlsApi = tls) {
+  try {
+    const now = tlsApi.getCACertificates('default');
+    const have = new Set(now);
+    const add = tlsApi.getCACertificates('system').filter((c) => !have.has(c));
+    if (add.length > 0) tlsApi.setDefaultCACertificates([...now, ...add]);
+    return add.length;
+  } catch (_) {
+    return -1;
+  }
 }
 
 /**

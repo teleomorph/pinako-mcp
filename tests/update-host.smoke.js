@@ -162,6 +162,8 @@ try {
   check('Pinako is told a newer version exists', !!avail && avail.version === NEWER && avail.can === true, avail);
   await sleep(1200);   // several of its checks later
   check('nothing was downloaded: the switch is respected', srv.dl === 0 && fs.readFileSync(a.target).equals(OLD), { dl: srv.dl });
+  check("HTTPS also trusts the computer's own certificate list (a virus scanner or proxy that re-signs it)",
+    /HTTPS also trusts this computer's own certificate list \(\d+ not in Node's own\)/.test(a.log()));
 
   // ── 2. Asked: download, check, swap. Busy: stay. Quiet: end. ──────────────
   console.log('\nPinako asks for it, while an AI app is busy');

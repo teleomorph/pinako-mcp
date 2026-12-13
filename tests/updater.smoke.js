@@ -8,7 +8,8 @@ import path from 'node:path';
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createUpdater, runSelfTest, stateNames, FAIL_NOTICE_AFTER } from '../update/updater.js';
+import tls from 'node:tls';
+import { createUpdater, runSelfTest, stateNames, FAIL_NOTICE_AFTER, trustSystemCertificates } from '../update/updater.js';
 import { bridgeIsQuiet } from '../update/quiet.js';
 import { readTestTrust, trustLineOf, PRODUCTION_TRUST } from '../update/trust.js';
 import { signerMatches, checkWindowsSignature, readWindowsSignature } from '../update/authenticode.js';
@@ -994,6 +995,28 @@ const refused = async (c, code, { list = false } = {}) => {
     fs.writeFileSync(plain, 'not a program');
     assert.equal((await checkWindowsSignature(plain, pin)).code, 'CODE_SIGNATURE_BAD');
   }
+}
+
+// ── HTTPS behind a virus scanner or company proxy ───────────────────────────
+// Such a product re-signs HTTPS with a root it put in the computer's own list.
+// The Bridge adds that list to Node's, once, before the first check.
+{
+  let set = null;
+  const fake = (lists) => ({ getCACertificates: (which) => lists[which].slice(), setDefaultCACertificates: (c) => { set = c; } });
+  assert.equal(trustSystemCertificates(fake({ default: ['a', 'b'], system: ['b', 'c'] })), 1);
+  assert.deepEqual(set, ['a', 'b', 'c'], "Node's own list, and the computer's added, each once");
+  set = null;
+  assert.equal(trustSystemCertificates(fake({ default: ['a'], system: ['a'] })), 0);
+  assert.equal(set, null, 'nothing new: nothing changed');
+  // A Node too old to read the computer's list (before 24.5): it says so, and changes nothing.
+  assert.equal(trustSystemCertificates({ getCACertificates: () => { throw new Error('no'); }, setDefaultCACertificates: () => { set = 1; } }), -1);
+  assert.equal(set, null);
+  // The real one, on this computer.
+  const added = trustSystemCertificates();
+  assert.ok(added >= 0, 'this Node can read the computer\'s list');
+  const now = new Set(tls.getCACertificates('default'));
+  assert.ok(tls.getCACertificates('system').every((c) => now.has(c)), "every certificate the computer trusts is trusted now");
+  if (process.platform === 'win32') assert.ok(tls.getCACertificates('system').length > 0, 'Windows has a list');
 }
 
 await new Promise((r) => server.close(r));
