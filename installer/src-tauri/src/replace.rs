@@ -317,7 +317,9 @@ mod tests {
     fn run_copy(at: &Path) -> Child {
         std::fs::copy(std::env::current_exe().unwrap(), at).unwrap();
         let c = Command::new(at)
-            .args(["tests::sleeper", "--exact", "--nocapture"])
+            // The full name: with --exact, "tests::sleeper" matches nothing, and the
+            // copy would end at once instead of staying up.
+            .args(["replace::tests::sleeper", "--exact", "--nocapture"])
             .env("PINAKO_REPLACE_SLEEPER", "1")
             .stdout(Stdio::null()).stderr(Stdio::null())
             .spawn().unwrap();

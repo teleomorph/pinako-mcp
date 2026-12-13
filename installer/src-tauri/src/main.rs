@@ -695,7 +695,7 @@ fn install_claude_plugin(service: &Path) -> Option<String> {
 fn open_url(url: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
+        std::process::Command::new(windows_cmd())
             .args(["/c", "start", "", &url])
             .spawn()
             .map_err(|e| e.to_string())?;
@@ -934,7 +934,7 @@ fn read_json(path: &Path) -> Result<serde_json::Value, String> {
 fn run_claude_cli(args: &[&str]) -> bool {
     // Windows resolves the `claude.cmd` npm shim only through a shell.
     #[cfg(target_os = "windows")]
-    let out = std::process::Command::new("cmd")
+    let out = std::process::Command::new(windows_cmd())
         .arg("/c")
         .arg("claude")
         .args(args)
@@ -1244,7 +1244,7 @@ fn run_code_add_mcp() -> bool {
     let entry = serde_json::json!({ "name": SERVER_KEY, "type": "http", "url": mcp_url })
         .to_string();
     #[cfg(target_os = "windows")]
-    let out = std::process::Command::new("cmd")
+    let out = std::process::Command::new(windows_cmd())
         .args(["/c", "code", "--add-mcp", &entry])
         .output();
     #[cfg(not(target_os = "windows"))]
@@ -1352,9 +1352,42 @@ fn upsert_hermes_yaml(path: &Path) -> Result<(), String> {
     write_text(path, &next)
 }
 
+// ── Programs started by name (Windows) ───────────────────────────────────────
+// The installer is usually started from Downloads, where any web page can leave
+// a file. Two lookups would find one there (both shown by experiment,
+// 2026-12-13):
+// - Rust's own search for a bare "cmd" looks in the installer's OWN folder
+//   before System32, so a cmd.exe left beside the installer would run. Hence
+//   `windows_cmd()`: cmd by its full path, never by name.
+// - cmd looks for what it is asked to run ("claude", "code") in the CURRENT
+//   folder first, which is Downloads when the installer is opened from there.
+//   `NoDefaultCurrentDirectoryInExePath` is Windows's own switch for "never the
+//   current folder"; every program started from here inherits it.
+// The text installer does the same (setup/main.js, update/authenticode.js).
+
+#[cfg(target_os = "windows")]
+fn windows_cmd() -> PathBuf {
+    let root = ["SystemRoot", "windir"]
+        .iter()
+        .filter_map(|name| std::env::var_os(name))
+        .map(PathBuf::from)
+        .find(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("cmd.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn never_the_current_folder() {
+    std::env::set_var("NoDefaultCurrentDirectoryInExePath", "1");
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 fn main() {
+    // First, before any program is started.
+    #[cfg(target_os = "windows")]
+    never_the_current_folder();
+
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             detect_clients,
@@ -1366,4 +1399,46 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pinako installer");
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod lookup_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn cmd_is_named_by_its_full_path() {
+        let cmd = windows_cmd();
+        assert!(cmd.is_absolute() && cmd.is_file(), "{}", cmd.display());
+        // A regression guard: no program is started by the bare name.
+        for (file, text) in [("main.rs", include_str!("main.rs")), ("replace.rs", include_str!("replace.rs"))] {
+            for name in ["cmd", "powershell", "reg", "where"] {
+                let bare = format!("Command::new(\"{name}\")");
+                assert!(!text.contains(&bare), "{file} starts {name} by its bare name");
+            }
+        }
+    }
+
+    // What a web page could leave in Downloads: a claude.cmd that cmd would find
+    // in the current folder before the real one.
+    #[test]
+    fn a_planted_program_in_the_current_folder_is_not_run() {
+        let dir = std::env::temp_dir().join(format!("pinako-lookup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pinako-lookup-probe.cmd"), "@echo PLANTED-RAN\r\n").unwrap();
+        let run = |switch_on: bool| {
+            let mut c = Command::new(windows_cmd());
+            c.args(["/c", "pinako-lookup-probe"]).current_dir(&dir);
+            if !switch_on { c.env_remove("NoDefaultCurrentDirectoryInExePath"); }
+            String::from_utf8_lossy(&c.output().unwrap().stdout).contains("PLANTED-RAN")
+        };
+        // Without the switch the planted file runs: the hole this test is about.
+        assert!(run(false), "the test cannot show the hole on this computer");
+        // Some computers have the switch on for everything; take it away so
+        // only the installer's own call can turn it on.
+        std::env::remove_var("NoDefaultCurrentDirectoryInExePath");
+        never_the_current_folder();
+        assert!(!run(true), "a program in the current folder ran with the switch on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
