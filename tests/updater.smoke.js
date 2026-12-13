@@ -282,6 +282,18 @@ const refused = async (c, code) => {
   // Off again.
   c.up.setAuto(false);
   assert.equal(c.make().status().auto, false);
+
+  // Quiet by default (what the Bridge itself asks for): nobody chose, so it installs.
+  const q = fresh({ autoDefault: true });
+  assert.equal(q.up.status().auto, true);
+  assert.equal((await q.up.tick()).installed, true);
+  // ...and "off" is respected over that default: told, nothing downloaded.
+  const o = fresh({ autoDefault: true });
+  o.up.setAuto(false);
+  assert.equal(o.up.status().auto, false);
+  await o.up.tick(); await o.up.tick();
+  assert.equal(srv.hits.dl, 0); o.untouched();
+  assert.equal(o.up.status().state, 'available');
 }
 
 // ── The Windows signer rule ─────────────────────────────────────────────────

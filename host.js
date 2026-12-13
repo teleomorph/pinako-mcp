@@ -6862,8 +6862,14 @@ async function tryBindOrForward(initialAttempt) {
 //   state: none | available | downloading | verifying | installed | failed,
 //          and 'restarting' once, just before this process ends for the new one.
 // WHAT PINAKO MAY ASK (handleNmMessage): bridgeUpdateApply (install it now),
-// bridgeUpdateAuto { on } (install later ones without asking). Both arrive only
-// on the native port, from the Pinako extension itself. None of the three
+// bridgeUpdateAuto { on } (the person's switch). Both arrive only on the native
+// port, from the Pinako extension itself.
+//
+// QUIET BY DEFAULT (owner, 2026-12-12). Until the person says otherwise, a
+// newer build is installed without asking, so someone who never opens a notice
+// still gets the fixes. The switch (bridgeUpdateAuto { on: false }) is always
+// respected: off means "tell me and wait for me", and nothing, not even an
+// update Pinako requires, installs until they ask (bridgeUpdateApply). None of the three
 // travels through the leader/forwarder relay (HOST_PROTOCOL_TYPES).
 //
 // WHEN THE NEW BUILD TAKES OVER. The swap leaves this process running from the
@@ -6925,7 +6931,7 @@ function _selfUpdatePoll() {
   try { pending = _updater.restartPending(); } catch (_) {}
   if (!pending || !_bridgeIsQuiet()) return;
   log(`[${process.pid}] exiting so Bridge ${pending.version} takes over (this one is ${pkg.version}). Nothing was in progress.`);
-  try { nmWrite({ type: 'bridgeUpdate', can: true, auto: false, state: 'restarting', version: pending.version }); } catch (_) {}
+  try { nmWrite({ type: 'bridgeUpdate', ...(_bridgeUpdateStatus() || { can: true }), state: 'restarting', version: pending.version }); } catch (_) {}
   setTimeout(() => process.exit(0), 250);
 }
 
@@ -6940,6 +6946,7 @@ if (!BRIDGE_URL && !HOOK_NAME) {
       platformKey: updatePlatformKey(),
       log,
       onChange: () => { try { _sendBridgeUpdate(); } catch (_) {} },
+      autoDefault: true,
       timings: (UPDATE_TRUST.test && UPDATE_TRUST.timings) || undefined,
       // A run from source under a test file replaces a temp file that is not a
       // program, so it cannot be started once. A packaged build always is.

@@ -8,13 +8,15 @@
  * computer, signed with a key made for this run.
  *
  * What it pins:
- *   - Pinako is told a newer Bridge exists, and nothing is downloaded until it asks.
+ *   - Updates are quiet by default: a Bridge nobody has told otherwise installs
+ *     a newer build by itself.
+ *   - Switched off, the switch is respected: Pinako is told a newer Bridge
+ *     exists, and nothing is downloaded until it asks.
  *   - Asked, the Bridge downloads, checks, swaps, and says so.
  *   - It does NOT end while an AI app is still asking it things; it ends, for
  *     the new build, once things have been quiet.
  *   - An old Bridge that starts after the swap does not end itself in a loop.
  *   - A tampered download is refused, the program is untouched, the Bridge lives.
- *   - "Automatically from now on" installs without being asked.
  *   - A Bridge without update keys says nothing and does nothing.
  */
 
@@ -67,9 +69,16 @@ let nextPort = 37840;
 const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('PINAKO_')));
 const live = new Set();
 
-function startBridge(name, { trust = true, dataDir } = {}) {
+// `auto`: what the person's switch says before this Bridge starts. false (the
+// default here) = they switched automatic updates off; null = they never
+// touched it.
+function startBridge(name, { trust = true, dataDir, auto = false } = {}) {
   const dir = dataDir || path.join(ROOT, name);
   fs.mkdirSync(dir, { recursive: true });
+  if (trust && !dataDir && auto !== null) {
+    fs.mkdirSync(path.join(dir, 'Pinako'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'Pinako', 'bridge-update.json'), JSON.stringify({ auto }));
+  }
   const target = path.join(dir, 'svc');
   if (!fs.existsSync(target)) fs.writeFileSync(target, OLD);
   const port = nextPort++;
@@ -131,7 +140,7 @@ function startBridge(name, { trust = true, dataDir } = {}) {
 
 try {
   // ── 1. Told, not downloaded ───────────────────────────────────────────────
-  console.log('\nA newer Bridge exists');
+  console.log('\nA newer Bridge exists, and the person switched automatic updates off');
   const a = startBridge('a');
   const first = await a.waitFor((m) => m.type === 'getTree');
   check('the Bridge speaks first with its version', !!first && first.bridgeVersion === RUNNING, first);
@@ -139,7 +148,8 @@ try {
     !!first && !!first.bridgeUpdate && first.bridgeUpdate.can === true && first.bridgeUpdate.state === 'none' && first.bridgeUpdate.auto === false, first && first.bridgeUpdate);
   const avail = await a.update('available');
   check('Pinako is told a newer version exists', !!avail && avail.version === NEWER && avail.can === true, avail);
-  check('nothing was downloaded', srv.dl === 0 && fs.readFileSync(a.target).equals(OLD), { dl: srv.dl });
+  await sleep(1200);   // several of its checks later
+  check('nothing was downloaded: the switch is respected', srv.dl === 0 && fs.readFileSync(a.target).equals(OLD), { dl: srv.dl });
 
   // ── 2. Asked: download, check, swap. Busy: stay. Quiet: end. ──────────────
   console.log('\nPinako asks for it, while an AI app is busy');
@@ -196,17 +206,28 @@ try {
   await t.stop();
   srv.body = NEW;
 
-  // ── 5. Automatically from now on ──────────────────────────────────────────
-  console.log('\n"Automatically from now on"');
-  const u = startBridge('u');
-  await u.waitFor((m) => m.type === 'getTree');
+  // ── 5. Quiet by default, and the switch ───────────────────────────────────
+  console.log('\nNobody touched the switch');
   const before = srv.dl;
-  u.send({ type: 'bridgeUpdateAuto', on: true });
+  const u = startBridge('u', { auto: null });
+  const uFirst = await u.waitFor((m) => m.type === 'getTree');
+  check('the Bridge says updates are automatic', !!uFirst && !!uFirst.bridgeUpdate && uFirst.bridgeUpdate.auto === true, uFirst && uFirst.bridgeUpdate);
   const auto = await u.update('installed');
-  check('it installs without being asked', !!auto && auto.version === NEWER && srv.dl === before + 1 && fs.readFileSync(u.target).equals(NEW), auto);
-  check('the choice is kept for this computer', u.state().auto === true, u.state());
-  check('and Pinako is told the choice is on', u.messages.some((m) => m.type === 'bridgeUpdate' && m.auto === true));
+  check('it installs by itself, asked by nobody', !!auto && auto.version === NEWER && srv.dl === before + 1 && fs.readFileSync(u.target).equals(NEW), auto);
+  u.send({ type: 'bridgeUpdateAuto', on: false });
+  const off = await u.waitFor((m) => m.type === 'bridgeUpdate' && m.auto === false);
+  check('switched off: kept for this computer, and Pinako is told', !!off && u.state().auto === false, { off, state: u.state() });
   await u.stop();
+
+  console.log('\nSwitched back on');
+  const w = startBridge('w');   // starts switched off
+  await w.update('available');
+  const wBefore = srv.dl;
+  w.send({ type: 'bridgeUpdateAuto', on: true });
+  const on = await w.update('installed');
+  check('it installs without being asked again', !!on && on.version === NEWER && srv.dl === wBefore + 1 && fs.readFileSync(w.target).equals(NEW), on);
+  check('the choice is kept for this computer', w.state().auto === true, w.state());
+  await w.stop();
 
   // ── 6. No keys: off ───────────────────────────────────────────────────────
   console.log('\nA Bridge with no update keys');
