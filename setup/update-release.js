@@ -23,6 +23,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SIGN_CONTEXT, MANIFEST_SCHEMA, verifyEnvelope, readRelease, parseVersion, compareVersions } from '../update/manifest.js';
 import { PRODUCTION_TRUST, readTestTrust, trustLineOf } from '../update/trust.js';
+import { checkWindowsSignature } from '../update/authenticode.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
@@ -137,7 +138,7 @@ function diagOf(file) {
   } catch (e) { die(`${file} --diag did not run: ${e.message}`); return []; }
 }
 
-function cmdSign(args) {
+async function cmdSign(args) {
   const trust = loadTrust(args);
   const version = String(args.version || '');
   if (!parseVersion(version)) die('sign needs --version X.Y.Z.');
@@ -178,6 +179,16 @@ function cmdSign(args) {
       if (!diag.includes(`version: ${version}`)) die(`${file} is not version ${version} (its --diag says: ${diag.find((l) => l.startsWith('version:')) || 'nothing'}).`);
       const wanted = trustLineOf(trust);
       if (!diag.includes(wanted)) die(`${file} --diag does not say "${wanted}". ${trust.test ? '' : 'A test build must never be published.'}`);
+    }
+    // A Windows build must carry the signing identity installed Bridges demand
+    // (windowsSigners), checked the way they check it. Listed without it, every
+    // Bridge would download the build and refuse it.
+    if (key.startsWith('win32-') && Array.isArray(trust.windowsSigners) && trust.windowsSigners.length > 0) {
+      if (process.platform !== 'win32') die(`${file} must carry Pinako's Windows signature, and only a Windows computer can check that. Sign the list there.`);
+      const sig = await checkWindowsSignature(file, trust.windowsSigners);
+      if (!sig || sig.ok !== true) {
+        die(`${file} does not carry the Windows signature installed Bridges demand (${(sig && sig.code) || 'no answer'}): ${(sig && sig.message) || ''} Build it with setup/build.js, without --no-sign, and sign the list again.`);
+      }
     }
     const name = assetName(key);
     fs.copyFileSync(file, path.join(assetsDir, name));
@@ -256,7 +267,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0];
   if (cmd === 'keygen') cmdKeygen(args);
-  else if (cmd === 'sign') cmdSign(args);
+  else if (cmd === 'sign') cmdSign(args).catch((e) => die((e && e.message) || String(e)));
   else if (cmd === 'verify') cmdVerify(args);
   else die('Usage: node setup/update-release.js keygen | sign | verify   (see the top of this file)');
 }

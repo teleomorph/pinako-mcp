@@ -149,6 +149,16 @@ assert.ok(PRODUCTION_TRUST.manifestUrls.every((u) => u.includes(`-${PRODUCTION_T
 assert.equal(allowedUrl(`${PRODUCTION_TRUST.assetPrefix}v1.3.9/${assetName('win32-x64')}`, PRODUCTION_TRUST), true);
 for (const k of PRODUCTION_TRUST.keys) assert.match(k.x, /^[A-Za-z0-9_-]{43}$/, 'a built-in key is 32 bytes');
 assert.equal(new Set(PRODUCTION_TRUST.keys.map((k) => k.id)).size, PRODUCTION_TRUST.keys.length);
+// The Windows signer: one signing profile's own identity number (never the
+// "...97.1.0" every Public Trust certificate carries, which would let in any
+// publisher), and a whole SHA-1 thumbprint for the root.
+assert.ok(Object.isFrozen(PRODUCTION_TRUST.windowsSigners) && PRODUCTION_TRUST.windowsSigners.length >= 1, 'released Windows builds are held to a signer');
+for (const s of PRODUCTION_TRUST.windowsSigners) {
+  assert.ok(Object.isFrozen(s));
+  assert.match(s.eku, /^1\.3\.6\.1\.4\.1\.311\.97\.\d+\.\d+\.\d+\.\d+$/, 'a signing profile\'s identity number');
+  assert.ok(!s.eku.startsWith('1.3.6.1.4.1.311.97.1.'), 'not the number every Public Trust certificate carries');
+  assert.match(s.rootThumbprint, /^[0-9A-F]{40}$/);
+}
 assert.equal(platformKey('win32', 'x64'), 'win32-x64');
 assert.equal(assetName('win32-x64'), 'pinako-mcp-service-win32-x64.exe');
 assert.equal(assetName('linux-x64'), 'pinako-mcp-service-linux-x64');
@@ -194,6 +204,24 @@ assert.deepEqual([...SELF_UPDATE_PLATFORMS], ['win32-x64'], 'only Windows update
   fs.writeFileSync(path.join(empty, assetName('testos-x64')), 'another build');
   r = run('verify', '--trust', trustFile, '--manifest', path.join(dir, 'a.json'), '--assets', empty);
   assert.equal(r.status, 1); assert.match(r.stderr, /NOT the file/);
+  // A trust that names a Windows signer: a Windows build without that signature
+  // is never listed (every installed Bridge would download it and refuse it).
+  // The platform is one this computer is not, so the tool does not start the file.
+  {
+    const signedTrust = path.join(dir, 'trust-signed.json');
+    fs.writeFileSync(signedTrust, JSON.stringify({ keys: [{ id: 't1', x: ours.x }], manifestUrls: ['http://127.0.0.1:1/l.json'], assetPrefix: 'http://127.0.0.1:1/dl/',
+      windowsSigners: [{ eku: '1.3.6.1.4.1.311.97.1.2.3.4', rootThumbprint: 'AB'.repeat(20) }] }));
+    const winKey = process.arch === 'arm64' ? 'win32-x64' : 'win32-arm64';
+    const signedRun = (trustPath, out) => spawnSync(process.execPath, [TOOL, 'sign', '--trust', trustPath, '--key', keyFile, '--key-id', 't1', '--version', '1.3.9',
+      '--asset', `${winKey}=${build}`, '--out', path.join(dir, out), '--assets-out', path.join(dir, 'assets-win')], { encoding: 'utf8', timeout: 120_000 });
+    r = signedRun(signedTrust, 'f.json');
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /Windows signature/);
+    assert.equal(fs.existsSync(path.join(dir, 'f.json')), false);
+    assert.equal(fs.existsSync(path.join(dir, 'assets-win', assetName(winKey))), false, 'the refused build is not copied out for upload');
+    // The same build under a trust that names no signer is listed as before.
+    assert.equal(signedRun(trustFile, 'g.json').status, 0);
+  }
   // Temp folder of this run only; nothing in it is linked anywhere.
   fs.rmSync(dir, { recursive: true, force: true });
 }

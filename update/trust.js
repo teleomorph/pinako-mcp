@@ -18,10 +18,17 @@
  *   manifestUrls   Where the signed list is read from, tried in order.
  *   assetPrefix    Every download address in a list must start with this.
  *   hosts          The only hosts the updater talks to, redirects included.
- *   windowsSigners The code-signing identity a Windows build must carry, once
- *                  releases are signed (docs/bridge-auto-update.md in the
- *                  extension repo, "Turning on Windows signing"). EMPTY = that
- *                  extra check is off and the signed list is the only gate.
+ *   windowsSigners The code-signing identity a Windows build must carry
+ *                  (docs/bridge-auto-update.md in the extension repo, "Turning
+ *                  on Windows signing"): { eku, rootThumbprint }, both must
+ *                  match (update/authenticode.js says why those two). EMPTY =
+ *                  that extra check is off and the signed list is the only gate.
+ *                  FILLED IN = EVERY WINDOWS RELEASE MUST BE SIGNED with that
+ *                  identity, or every installed Bridge refuses it; the build
+ *                  (setup/build.js) and the release tool (setup/update-release.js
+ *                  sign) both hold a build to it. A signing profile that is made
+ *                  again gets a new number: release a Bridge that lists BOTH the
+ *                  old and the new one before anything is signed with the new.
  *
  * A TEST BUILD (setup/build.js --test-trust <file>) replaces this whole object
  * and says so in --diag ("update-trust: TEST"). Never publish one.
@@ -39,7 +46,16 @@ export const PRODUCTION_TRUST = Object.freeze({
   assetPrefix: 'https://github.com/teleomorph/pinako-mcp/releases/download/',
   hosts: Object.freeze(['github.com', 'raw.githubusercontent.com', 'pinako.pro']),
   hostSuffixes: Object.freeze(['.githubusercontent.com']),
-  windowsSigners: Object.freeze([]),
+  windowsSigners: Object.freeze([
+    // Pinako's Azure Artifact Signing profile (Public Trust), and the Microsoft
+    // root its certificates chain to ("Microsoft Identity Verification Root
+    // Certificate Authority 2020"). Both are in every signed build's own
+    // certificate; neither is a secret.
+    Object.freeze({
+      eku: '1.3.6.1.4.1.311.97.687968708.584445298.364708615.288458525',
+      rootThumbprint: 'F40042E2E5F7E8EF8189FED15519AECE42C3BFA2',
+    }),
+  ]),
   test: false,
 });
 

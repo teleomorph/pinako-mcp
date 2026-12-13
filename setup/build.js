@@ -30,12 +30,23 @@
  * It trusts the test keys and test address in that file instead of
  * update/trust.js, says "update-trust: TEST" in --diag, goes to dist-test/
  * (never dist/), and builds no installer. NEVER PUBLISH ONE.
+ *
+ * WINDOWS CODE SIGNING (setup/sign-windows.js). When the build trusts a Windows
+ * signer (`windowsSigners` in update/trust.js, or in the test trust file), an
+ * installed Bridge of this build refuses an unsigned download. So the Windows
+ * files are signed here: the service program right after it is made (the
+ * installers embed that signed file, and the self-update serves the same one),
+ * then each installer. The build FAILS if one cannot be signed.
+ *   node setup/build.js --no-sign   ← leave them unsigned. Never publish that
+ *                                     build: every installed Bridge refuses it.
  */
 
 import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PRODUCTION_TRUST, readTestTrust } from '../update/trust.js';
+import { findSigningTools, signAndCheck } from './sign-windows.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT      = path.join(__dirname, '..');
@@ -62,6 +73,15 @@ const INSTALLER = path.join(ROOT, 'installer');
 const buildAll        = process.argv.includes('--all');
 const skipTauri       = process.argv.includes('--no-tauri') || !!testTrustFile;
 const skipCliInstaller = process.argv.includes('--no-cli') || !!testTrustFile;
+
+// The Windows signers this build trusts. Not empty = its Windows files are
+// signed (see the top of this file).
+const noSign = process.argv.includes('--no-sign');
+function buildSigners() {
+  if (!testTrustFile) return PRODUCTION_TRUST.windowsSigners;
+  const t = readTestTrust(JSON.parse(fs.readFileSync(testTrustFile, 'utf8')));
+  return t ? t.windowsSigners : [];
+}
 
 // Node 24 LTS via @yao-pkg/pkg (vercel/pkg is archived and capped at node18).
 const TARGETS_DEFAULT = ['node24-win-x64'];
@@ -216,6 +236,7 @@ function buildTauriInstaller() {
     fs.chmodSync(setupOut, 0o755);
   }
   console.log(`  \x1b[32m✓\x1b[0m  dist/${path.basename(setupOut)}  (${fileSizeMb(setupOut)} MB)`);
+  return setupOut;
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -225,6 +246,26 @@ async function build() {
 
   fs.mkdirSync(DIST,   { recursive: true });
   fs.mkdirSync(STAGED, { recursive: true });
+
+  // ── Windows code signing: decided before the long stages, so that a missing
+  //    tool or settings file stops the build now and not ten minutes in ──────
+  const signers = buildSigners();
+  const mustSign = signers.length > 0 && TARGETS.some((t) => t.includes('-win-'));
+  let signTools = null;
+  if (mustSign && noSign) {
+    console.log('\n  \x1b[41m\x1b[37m NOT SIGNED \x1b[0m  --no-sign: the Windows files of this build carry no signature. Never publish it: every installed Bridge refuses an unsigned update.\n');
+  } else if (mustSign) {
+    if (process.platform !== 'win32') {
+      throw new Error('The Windows files of this build must be signed, and only a Windows computer can sign them. Build there, or pass --no-sign for a build that is never published.');
+    }
+    signTools = findSigningTools();
+  }
+  const signWindowsFile = async (file) => {
+    if (!signTools) return;
+    await signAndCheck(file, signers, signTools);
+    console.log(`  \x1b[32m✓\x1b[0m  signed, and it passes the Bridge's own check: ${path.relative(ROOT, file)}`);
+  };
+  const isWinTarget = (target) => target.includes('-win-');
 
   // ── Stage 1: bundle host.js with esbuild ──────────────────────────────────
   step('Stage 1: bundling with esbuild...');
@@ -244,7 +285,11 @@ async function build() {
     const name = EXE_SUFFIX[target];
     const out  = path.join(DIST, name);
     pkgWrap(serviceBundle, target, out);
-    console.log(`  \x1b[32m✓\x1b[0m  dist/${name}  (${fileSizeMb(out)} MB)`);
+    // Signed HERE, before anything reads it: the CLI installer (stage 2b) and
+    // the GUI installer (stage 3) embed this file, and the release list
+    // (setup/update-release.js sign) takes its size and SHA-256 from it.
+    if (isWinTarget(target)) await signWindowsFile(out);
+    console.log(`  \x1b[32m✓\x1b[0m  ${path.relative(ROOT, out)}  (${fileSizeMb(out)} MB)`);
   }
 
   // ── Stage 2b: CLI installer executables ───────────────────────────────────
@@ -276,6 +321,7 @@ async function build() {
       const cliSuffix = CLI_INSTALLER_SUFFIX[target];
       const cliOut = path.join(DIST, cliSuffix);
       pkgWrap(cliBundle, target, cliOut);
+      if (isWinTarget(target)) await signWindowsFile(cliOut);
       console.log(`  \x1b[32m✓\x1b[0m  dist/${cliSuffix}  (${fileSizeMb(cliOut)} MB)`);
     }
     // Clean up generated file
@@ -298,7 +344,8 @@ async function build() {
       console.log('\n  \x1b[33m⚠\x1b[0m  Tauri step skipped (no matching target for current platform).');
     } else {
       copyWordmark();
-      buildTauriInstaller();
+      const setupOut = buildTauriInstaller();
+      if (process.platform === 'win32') await signWindowsFile(setupOut);
     }
   }
 
@@ -308,7 +355,11 @@ async function build() {
   console.log('  1. Test on a clean machine:');
   console.log('       Windows: run dist/pinako-ai-bridge-setup.exe');
   console.log('       Linux:   chmod +x dist/pinako-ai-bridge-cli-linux-x64 && ./dist/pinako-ai-bridge-cli-linux-x64');
-  console.log('  2. Sign executables before distributing');
+  console.log(signTools
+    ? '  2. The Windows files are signed. Mac and Linux files are not.'
+    : (mustSign
+      ? '  2. \x1b[31mTHE WINDOWS FILES ARE NOT SIGNED (--no-sign). Do not publish this build.\x1b[0m'
+      : '  2. Sign executables before distributing'));
   console.log('  3. Upload to pinako.pro/downloads/');
   console.log('');
 }
