@@ -270,6 +270,29 @@ try {
   busy = false; await busyLoop;
   await lead.stop();
 
+  // ── 3d. An AI app that only pings ─────────────────────────────────────────
+  // Some AI apps send a bare `ping` on a timer to keep the connection warm
+  // (Hermes every 180 s by default, settable down to 5 s). That is not work:
+  // the Bridge must still find its quiet moment, here with a ping every 150 ms.
+  console.log('\nAn AI app that only pings, alone and in a batch');
+  const pg = startBridge('pg', { auto: null });   // installs by itself
+  await pg.waitFor((m) => m.type === 'getTree');
+  let pingOn = true;
+  let pings = 0;
+  const pingLoop = (async () => {
+    for (let i = 0; pingOn; i++) {
+      const body = i % 2 ? '[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]' : '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+      try { await fetch(`http://127.0.0.1:${pg.port}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }); pings++; } catch (_) {}
+      await sleep(150);
+    }
+  })();
+  const pgIn = await pg.update('installed');
+  check('the new version goes in', !!pgIn && pgIn.version === NEWER, pgIn);
+  const pgGone = await pg.update('restarting', 15_000);
+  for (let i = 0; i < 100 && pg.exit === null; i++) await sleep(40);
+  check('it ends for the new build, pings or not', !!pgGone && pg.exit === 0 && pings > 10, { pgGone, exit: pg.exit, pings });
+  pingOn = false; await pingLoop;
+
   // ── 4. A tampered download ────────────────────────────────────────────────
   console.log('\nThe download was tampered with');
   srv.body = Buffer.from(NEW); srv.body[7] ^= 1;

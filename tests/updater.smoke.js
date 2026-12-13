@@ -534,14 +534,30 @@ const refused = async (c, code, { list = false } = {}) => {
   fs.writeFileSync(c.stateFile, '{"highestSeen":"1.');
   const r = await c.up.tick();
   assert.equal(r.code, 'STATE_UNREADABLE');
-  assert.deepEqual(srv.hits, { list: 0, dl: 0 });
+  assert.deepEqual(srv.hits, { list: 1, dl: 0 }, 'it looks whether a newer build exists, and downloads nothing');
   assert.equal(fs.readFileSync(c.stateFile, 'utf8'), '{"highestSeen":"1.', 'not written over');
   assert.equal(c.calls.log.filter((m) => m.includes('cannot be used')).length, 1, 'said once, not on every look');
   c.untouched();
+  // Such a file never heals, so it is said at once, as a failure: Pinako then
+  // offers "Try again", the one press that replaces it. (Before 2026-12-13 it
+  // said "none", and every automatic update stopped for good, silently.)
+  assert.deepEqual(c.up.status(), { can: true, auto: true, state: 'failed', version: '1.3.9', code: 'STATE_UNREADABLE' });
+  await c.up.tick();
+  assert.deepEqual(srv.hits, { list: 1, dl: 0 }, 'a later tick answers from what it looked at');
   // The person's own "Update now" goes on past it (what it held is lost either
   // way), and replaces it.
   assert.equal((await c.up.apply()).installed, true);
   assert.equal(c.state().installed.version, '1.3.9');
+  assert.equal(c.up.status().state, 'installed');
+
+  // Damaged, and nothing newer on offer: nothing to press, so nothing is said.
+  const e = fresh({ autoDefault: true });
+  srv.list = listFor({ version: '1.3.7' });
+  fs.writeFileSync(e.stateFile, 'not json');
+  assert.equal((await e.up.tick()).code, 'STATE_UNREADABLE');
+  assert.equal(srv.hits.list, 1);
+  assert.equal(e.up.status().state, 'none');
+  e.untouched();
 
   // There but unreadable (here: a folder where the file should be). Not even
   // "Update now" goes on: the newest version seen may be in there, and an empty

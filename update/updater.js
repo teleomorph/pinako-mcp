@@ -826,7 +826,15 @@ export function createUpdater(opts) {
   /** The periodic step: check, and install when the person chose "automatically". */
   async function tick() {
     recover();
-    if (!loadState().known) return { ok: false, code: 'STATE_UNREADABLE', message: 'The update notes on this computer cannot be read.' };
+    const loaded = loadState();
+    if (!loaded.known) {
+      // Nothing installs by itself. A file that is there but is not a state file
+      // never heals, and only the person's own press replaces it (check and
+      // patchState let it through): so look whether a newer build exists, and
+      // status() reports the file as a failure, which offers that press.
+      if (loaded.kind === 'garbage') await check();
+      return { ok: false, code: 'STATE_UNREADABLE', message: 'The update notes on this computer cannot be read.' };
+    }
     const c = await check();
     if (!c.ok || !c.update) return c;
     if (restartPending()) return c;
@@ -904,7 +912,8 @@ export function createUpdater(opts) {
    *   otherwise.
    */
   function status() {
-    const st = loadState().st;
+    const loaded = loadState();
+    const st = loaded.st;
     const out = { can: true, auto: switchNow().saved, state: 'none', version: '' };
     if (phase === 'downloading' || phase === 'verifying') {
       out.state = phase; out.version = phaseVersion;
@@ -923,6 +932,13 @@ export function createUpdater(opts) {
     // offer by now: that one is the news.
     if (phase === 'failed' && failShown && !(phaseVersion && avail && avail.version !== phaseVersion)) {
       out.state = 'failed'; out.code = failCode; out.version = phaseVersion || (avail ? avail.version : '');
+      return out;
+    }
+    // A notes file that is there but is not a state file stops every automatic
+    // install for good. Said at once, while a newer build is on offer: the
+    // person's "Try again" replaces the file.
+    if (loaded.kind === 'garbage' && avail) {
+      out.state = 'failed'; out.code = 'STATE_UNREADABLE'; out.version = avail.version;
       return out;
     }
     const le = st.lastError;

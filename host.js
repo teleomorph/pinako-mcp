@@ -629,6 +629,11 @@ let _updater = null;
 // reads them, to find a quiet moment.
 let _lastBridgeActivityAt = Date.now();
 let _httpInFlight = 0;
+// Set on a response whose request turned out to be no work: a bare MCP `ping`,
+// which some AI apps send on a timer to keep a connection warm (Hermes every
+// 180 s by default, settable down to 5 s; some gateways every 10 s). Counted
+// as work, it could keep a replaced Bridge from ever finding its quiet moment.
+const NOT_WORK = Symbol('notWork');
 
 // ─── In-memory cache (per browser) ────────────────────────────────────────────
 // Map<browserId, { tree, libraries, globalNotes, updatedAt, browserId, browserBrand }>.
@@ -5946,10 +5951,12 @@ const httpServer = http.createServer(async (req, res) => {
 
   // For the self-update's quiet moment. A liveness probe is not work, and a
   // GET is a stream that stays open for as long as its client lives, so
-  // neither counts as "being answered right now".
+  // neither counts as "being answered right now". Any other request is in
+  // flight from its arrival, and is the last activity when its answer goes
+  // out, unless it turned out to be no work (NOT_WORK: a bare `ping`).
   if (reqPath !== '/health') {
-    _lastBridgeActivityAt = Date.now();
-    if (req.method !== 'GET') {
+    if (req.method === 'GET') _lastBridgeActivityAt = Date.now();
+    else {
       _httpInFlight++;
       // 'finish' is the answer going out; 'close' alone can come only when a
       // kept-alive connection is dropped, many seconds later. Whichever is first.
@@ -5958,7 +5965,7 @@ const httpServer = http.createServer(async (req, res) => {
         if (!counted) return;
         counted = false;
         _httpInFlight = Math.max(0, _httpInFlight - 1);
-        _lastBridgeActivityAt = Date.now();
+        if (!res[NOT_WORK]) _lastBridgeActivityAt = Date.now();
       };
       res.once('finish', done);
       res.once('close', done);
@@ -6533,6 +6540,9 @@ const httpServer = http.createServer(async (req, res) => {
       const body = Buffer.concat(chunks).toString('utf8');
       let parsed;
       try { parsed = body ? JSON.parse(body) : undefined; } catch (_) {}
+      // A body that is only `ping` (alone or a batch of them) is no work.
+      const msgs = Array.isArray(parsed) ? parsed : [parsed];
+      if (msgs.length > 0 && msgs.every((m) => m && typeof m === 'object' && m.method === 'ping')) res[NOT_WORK] = true;
       logRequest('POST /mcp', req, parsed);
       try {
         const sessionId = req.headers['mcp-session-id'];
