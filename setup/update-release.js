@@ -174,17 +174,6 @@ async function cmdSign(args) {
       die(`${key} does not update itself yet (only ${SELF_UPDATE_PLATFORMS.join(', ')}). Leave it out, or pass --allow-platform ${key} once that platform has been proven.`);
     }
     if (!fs.existsSync(file)) die(`${file} does not exist. Build first.`);
-    // A build that can run here must say it is the right version and a real one.
-    if (key === `${process.platform}-${process.arch}`) {
-      const diag = diagOf(file);
-      if (!diag.includes(`version: ${version}`)) die(`${file} is not version ${version} (its --diag says: ${diag.find((l) => l.startsWith('version:')) || 'nothing'}).`);
-      const wanted = trustLineOf(trust);
-      if (!diag.includes(wanted)) die(`${file} --diag does not say "${wanted}". ${trust.test ? '' : 'A test build must never be published.'}`);
-      // --diag ends early in the program. Started the way the browser starts it
-      // (a spare port, a throwaway folder), it must come up, as every installed
-      // Bridge will also require before it swaps it in.
-      try { await runStartTest(file, 60_000); } catch (e) { die(`${file} did not come up as a Bridge: ${e.message}`); }
-    }
     // A Windows build must carry the signing identity installed Bridges demand
     // (windowsSigners), checked the way they check it. Listed without it, every
     // Bridge would download the build and refuse it.
@@ -194,6 +183,19 @@ async function cmdSign(args) {
       if (!sig || sig.ok !== true) {
         die(`${file} does not carry the Windows signature installed Bridges demand (${(sig && sig.code) || 'no answer'}): ${(sig && sig.message) || ''} Build it with setup/build.js, without --no-sign, and sign the list again.`);
       }
+    }
+    // A build that can run here must say it is the right version and a real one.
+    // Only after the signature check above: nothing is started that an installed
+    // Bridge would refuse to start (docs/bridge-auto-update.md, rule 1).
+    if (key === `${process.platform}-${process.arch}`) {
+      const diag = diagOf(file);
+      if (!diag.includes(`version: ${version}`)) die(`${file} is not version ${version} (its --diag says: ${diag.find((l) => l.startsWith('version:')) || 'nothing'}).`);
+      const wanted = trustLineOf(trust);
+      if (!diag.includes(wanted)) die(`${file} --diag does not say "${wanted}". ${trust.test ? '' : 'A test build must never be published.'}`);
+      // --diag ends early in the program. Started the way the browser starts it
+      // (a spare port, a throwaway folder), it must come up, as every installed
+      // Bridge will also require before it swaps it in.
+      try { await runStartTest(file, 60_000); } catch (e) { die(`${file} did not come up as a Bridge: ${e.message}`); }
     }
     const name = assetName(key);
     fs.copyFileSync(file, path.join(assetsDir, name));

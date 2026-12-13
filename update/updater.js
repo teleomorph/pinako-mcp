@@ -43,6 +43,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import net from 'node:net';
+import http from 'node:http';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
@@ -291,8 +292,8 @@ export function runSelfTest(file, version, timeoutMs, trustLine, run = execFile)
  * from source (`node host.js`).
  */
 export async function runStartTest(file, timeoutMs, { args = [], spawnImpl = spawn, freePortImpl = freePort } = {}) {
+  const port = await freePortImpl();     // first: a refusal here leaves no folder behind
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pinako-start-test-'));
-  const port = await freePortImpl();
   const env = {};
   for (const [k, v] of Object.entries(process.env)) if (!/^PINAKO_/i.test(k)) env[k] = v;
   Object.assign(env, { APPDATA: home, LOCALAPPDATA: home, USERPROFILE: home, HOME: home, XDG_DATA_HOME: home, XDG_CONFIG_HOME: home, PINAKO_MCP_PORT: String(port) });
@@ -325,15 +326,24 @@ export async function runStartTest(file, timeoutMs, { args = [], spawnImpl = spa
   }
 }
 
-async function answersHealth(port) {
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) });
-    if (!res.ok) return false;
-    const body = await res.json();
-    return !!body && body.ok === true;
-  } catch (_) {
-    return false;
-  }
+// A direct connection (node:http, no shared agent). Not fetch: with
+// NODE_USE_ENV_PROXY=1 and HTTP_PROXY set (some managed networks), fetch and
+// http's shared agent send even 127.0.0.1 to the proxy, which cannot reach it,
+// and every update would be refused.
+function answersHealth(port) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/health', agent: false, timeout: 2000 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { if (body.length < 65_536) body += c; });
+      res.on('error', () => resolve(false));
+      res.on('end', () => {
+        try { resolve(res.statusCode === 200 && JSON.parse(body).ok === true); } catch (_) { resolve(false); }
+      });
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(false));
+  });
 }
 
 // A port nobody is listening on, on this computer only.

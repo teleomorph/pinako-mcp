@@ -9,7 +9,7 @@ import http from 'node:http';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import tls from 'node:tls';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createUpdater, runSelfTest, runStartTest, stateNames, FAIL_NOTICE_AFTER, trustSystemCertificates } from '../update/updater.js';
 import { bridgeIsQuiet } from '../update/quiet.js';
@@ -884,6 +884,24 @@ const refused = async (c, code, { list = false } = {}) => {
   const keep = (file, args, o) => { mute = spawn(file, args, o); return mute; };
   await assert.rejects(runStartTest(process.execPath, 1500, { args: ['-e', 'setInterval(() => {}, 1000)'], spawnImpl: keep }), (e) => e.code === 'SELF_TEST_FAILED' && /did not come up/.test(e.message));
   assert.ok(mute.exitCode !== null || mute.signalCode !== null, 'and it was stopped');
+
+  // A managed network that sends web requests through a proxy (NODE_USE_ENV_PROXY
+  // with HTTP_PROXY, read when Node starts, so in a process of its own): the
+  // question to the started copy is asked directly, never through the proxy.
+  {
+    const updaterUrl = new URL('../update/updater.js', import.meta.url).href;
+    const fake = "require('http').createServer((q, s) => s.end('{\"ok\":true}')).listen(Number(process.env.PINAKO_MCP_PORT), '127.0.0.1')";
+    const script = `import { runStartTest } from ${JSON.stringify(updaterUrl)};
+      await runStartTest(process.execPath, 15000, { args: ['-e', ${JSON.stringify(fake)}] });
+      console.log('came up');`;
+    const dead = 'http://127.0.0.1:9';
+    const p = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8', timeout: 60_000,
+      env: { ...process.env, NODE_USE_ENV_PROXY: '1', HTTP_PROXY: dead, http_proxy: dead, NO_PROXY: '', no_proxy: '' },
+    });
+    assert.equal(p.status, 0, p.stderr);
+    assert.match(p.stdout, /came up/);
+  }
 
   // The Bridge itself, from source: it comes up. It is started with no PINAKO_
   // setting but its port (a test trust file would point it at the real
