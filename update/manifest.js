@@ -128,6 +128,7 @@ export function allowedUrl(address, trust) {
  * Read a list whose signature already passed. Returns
  *   { ok: true, update: { version, url, size, sha256, published } }  an update for this computer
  *   { ok: true, update: null, reason }                               nothing to take
+ *   { ok: true, update: null, reason, version }                      a newer build this Bridge cannot take by itself
  *   { ok: false, code, message }                                     refused
  *
  * ctx: { trust, currentVersion, platformKey, highestSeen }
@@ -154,12 +155,12 @@ export function readRelease(payload, ctx) {
   if (m.minFrom !== undefined) {
     if (!parseVersion(m.minFrom)) return fail('BAD_VERSION', 'The update list carries no usable version.');
     // This Bridge is too old to take the update by itself: the installer must do it.
-    if (compareVersions(currentVersion, m.minFrom) < 0) return { ok: true, update: null, reason: 'NEEDS_INSTALLER' };
+    if (compareVersions(currentVersion, m.minFrom) < 0) return { ok: true, update: null, reason: 'NEEDS_INSTALLER', version: m.version };
   }
 
   if (!isPlainObject(m.assets)) return fail('MANIFEST_SHAPE', 'The update list has the wrong shape.');
   const a = Object.prototype.hasOwnProperty.call(m.assets, platformKey) ? m.assets[platformKey] : undefined;
-  if (a === undefined) return { ok: true, update: null, reason: 'NO_BUILD_FOR_THIS_COMPUTER' };
+  if (a === undefined) return { ok: true, update: null, reason: 'NO_BUILD_FOR_THIS_COMPUTER', version: m.version };
   if (!isPlainObject(a)) return fail('MANIFEST_SHAPE', 'The update list has the wrong shape.');
   // The address must already be in its final form ("/../" would pass a
   // starts-with test and then resolve to another repository).

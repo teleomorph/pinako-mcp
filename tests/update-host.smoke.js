@@ -13,9 +13,13 @@
  *   - Switched off, the switch is respected: Pinako is told a newer Bridge
  *     exists, and nothing is downloaded until it asks.
  *   - Asked, the Bridge downloads, checks, swaps, and says so.
- *   - It does NOT end while an AI app is still asking it things; it ends, for
- *     the new build, once things have been quiet.
- *   - An old Bridge that starts after the swap does not end itself in a loop.
+ *   - It does NOT end while an AI app is still asking it things, or while one
+ *     request is still being answered; it ends, for the new build, once things
+ *     have been quiet.
+ *   - A second browser's Bridge (a forwarder) ends for the new build too: the
+ *     leader's heartbeat is not work.
+ *   - An old Bridge that starts after the swap does not end itself in a loop,
+ *     and does not fetch the version it was taken back from by itself.
  *   - A tampered download is refused, the program is untouched, the Bridge lives.
  *   - A Bridge without update keys says nothing and does nothing.
  */
@@ -26,8 +30,9 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { makeKeyPair, buildPayload, signPayload } from '../setup/update-release.js';
+import { stateNames } from '../update/updater.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOST_JS = path.join(HERE, '..', 'host.js');
@@ -39,6 +44,8 @@ const OLD = Buffer.from('the old program');
 const NEW = Buffer.from(`the new program ${NEWER} `.repeat(3000));
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A run from source under a test trust file keeps its notes under the test name.
+const STATE_FILE = stateNames({ test: true, line: MAJOR }).state;
 
 let passed = 0, failed = 0;
 function check(label, ok, detail) {
@@ -72,16 +79,16 @@ const live = new Set();
 // `auto`: what the person's switch says before this Bridge starts. false (the
 // default here) = they switched automatic updates off; null = they never
 // touched it.
-function startBridge(name, { trust = true, dataDir, auto = false } = {}) {
+function startBridge(name, { trust = true, dataDir, auto = false, port: usePort } = {}) {
   const dir = dataDir || path.join(ROOT, name);
   fs.mkdirSync(dir, { recursive: true });
   if (trust && !dataDir && auto !== null) {
     fs.mkdirSync(path.join(dir, 'Pinako'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'Pinako', 'bridge-update.json'), JSON.stringify({ auto }));
+    fs.writeFileSync(path.join(dir, 'Pinako', STATE_FILE), JSON.stringify({ auto }));
   }
   const target = path.join(dir, 'svc');
   if (!fs.existsSync(target)) fs.writeFileSync(target, OLD);
-  const port = nextPort++;
+  const port = usePort || nextPort++;
   const env = {
     ...baseEnv,
     PINAKO_MCP_PORT: String(port),
@@ -97,7 +104,10 @@ function startBridge(name, { trust = true, dataDir, auto = false } = {}) {
       line: MAJOR,
       targetPath: target,
       skipSelfTest: true,
-      timings: { firstCheckMs: 300, tickMs: 600_000, pollMs: 150, quietMs: 1500, cleanAfterMs: 600_000 },
+      // The leader's heartbeat to a forwarder comes several times inside the quiet
+      // period. leaveMs (250 in a release) is long enough here for a request to
+      // arrive between "restarting" and the end, every time.
+      timings: { firstCheckMs: 300, tickMs: 600_000, pollMs: 150, quietMs: 1500, leaveMs: 900, cleanAfterMs: 600_000, sseHeartbeatMs: 200 },
     }));
     env.PINAKO_UPDATE_TEST_TRUST = trustFile;
   }
@@ -134,7 +144,7 @@ function startBridge(name, { trust = true, dataDir, auto = false } = {}) {
   b.update = (state, ms, from) => b.waitFor((m) => m.type === 'bridgeUpdate' && m.state === state, ms, from);
   b.stop = async () => { if (b.exit === null) { try { child.kill(); } catch (_) {} } for (let i = 0; i < 50 && b.exit === null; i++) await sleep(40); };
   b.log = () => { try { return fs.readFileSync(path.join(dir, 'Pinako', 'pinako-mcp.log'), 'utf8'); } catch (_) { return ''; } };
-  b.state = () => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'Pinako', 'bridge-update.json'), 'utf8')); } catch (_) { return {}; } };
+  b.state = () => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'Pinako', STATE_FILE), 'utf8')); } catch (_) { return {}; } };
   return b;
 }
 
@@ -187,8 +197,74 @@ try {
   check('it does not claim an update is waiting for a restart', !!hello && hello.bridgeUpdate && hello.bridgeUpdate.state !== 'installed', hello && hello.bridgeUpdate);
   await sleep(3500);
   check('and it does not end itself', a2.exit === null, a2.exit);
-  check('the stale record is gone', a2.state().installed === undefined, a2.state());
+  check('it notes that this computer was taken back from that version', !!a2.state().skipAuto && a2.state().skipAuto.version === NEWER, a2.state());
+  // Switched to automatic, it still does not fetch that version by itself...
+  const dlBefore = srv.dl;
+  a2.send({ type: 'bridgeUpdateAuto', on: true });
+  await a2.waitFor((m) => m.type === 'bridgeUpdate' && m.auto === true);
+  await sleep(1500);
+  check('and does not install it again by itself', srv.dl === dlBefore && a2.exit === null, { dl: srv.dl, dlBefore });
   await a2.stop();
+
+  // ── 3b. One request still being answered ──────────────────────────────────
+  console.log('\nA request is still being answered when the update goes in');
+  const h = startBridge('h', { auto: null });   // installs by itself
+  await h.waitFor((m) => m.type === 'getTree');
+  // A POST whose body never finishes: the Bridge is in the middle of it.
+  const held = http.request({ host: '127.0.0.1', port: h.port, path: '/mcp', method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': 1000 } });
+  held.on('error', () => {});
+  held.write('{"jsonrpc":');
+  const hIn = await h.update('installed');
+  check('the new version goes in', !!hIn && hIn.version === NEWER, hIn);
+  await sleep(3500);   // more than twice the quiet period, and nothing new was asked
+  check('the Bridge does not end while one request is still being answered', h.exit === null && !h.messages.some((m) => m.type === 'bridgeUpdate' && m.state === 'restarting'), h.exit);
+  held.destroy();
+  const hGone = await h.update('restarting', 40_000);
+  // "Restarting" is said a moment before the end, so that it gets out. A
+  // request that arrives in that moment must not be cut off: the Bridge stays.
+  const lateFrom = h.messages.length;
+  const late = http.request({ host: '127.0.0.1', port: h.port, path: '/mcp', method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': 1000 } });
+  late.on('error', () => {});
+  late.write('{"jsonrpc":');
+  const stayed = await h.waitFor((m) => m.type === 'bridgeUpdate' && m.state === 'installed', 3000, lateFrom);
+  check('a request that arrives at the last moment keeps it alive, and Pinako is told it stayed', !!stayed && h.exit === null, { stayed, exit: h.exit });
+  check('the log says so', h.log().includes('a request arrived at the last moment'));
+  const againFrom = h.messages.length;
+  late.destroy();
+  const again = await h.update('restarting', 40_000, againFrom);
+  check('and it tries again when things are quiet', !!again, again);
+  for (let i = 0; i < 100 && h.exit === null; i++) await sleep(40);
+  check('it ends once that request is over', !!hGone && h.exit === 0, { hGone, exit: h.exit });
+
+  // ── 3c. A second browser's Bridge ─────────────────────────────────────────
+  // It cannot bind the port, so it forwards to the first, which keeps sending
+  // it a heartbeat. A heartbeat is not work: the forwarder must still find its
+  // quiet moment. (The first one is kept busy, so it stays and keeps sending.)
+  console.log('\nA second browser\'s Bridge, while the first stays busy');
+  const lead = startBridge('lead');
+  await lead.waitFor((m) => m.type === 'getTree');
+  const fwd = startBridge('fwd', { dataDir: lead.dir, port: lead.port });
+  await fwd.waitFor((m) => m.type === 'getTree');
+  fwd.send({ type: 'treeResponse', browserId: 'second-browser-0001', browserBrand: 'Second', userTier: 4, userId: '',
+    data: { tree: [{ id: 'w1', type: 'window', title: 'w', children: [] }], libraries: [], globalNotes: [], bookmarks: [], libraryGroups: [], libraryPanelOrder: [], docs: [] } });
+  for (let i = 0; i < 100 && !fwd.log().includes('SSE channel open.'); i++) await sleep(50);
+  check('the second Bridge is listening to the first', fwd.log().includes('SSE channel open.'));
+  let busy = true;
+  const busyLoop = (async () => {
+    while (busy) {
+      try { await fetch(`http://127.0.0.1:${lead.port}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch (_) {}
+      await sleep(150);
+    }
+  })();
+  fwd.send({ type: 'bridgeUpdateApply' });
+  const fIn = await fwd.update('installed');
+  check('the second Bridge installs the new version', !!fIn && fIn.version === NEWER, fIn);
+  const fGone = await fwd.update('restarting', 15_000);
+  for (let i = 0; i < 100 && fwd.exit === null; i++) await sleep(40);
+  check('and ends for it, heartbeats or not', !!fGone && fwd.exit === 0, { fGone, exit: fwd.exit });
+  check('while the busy first Bridge stays', lead.exit === null, lead.exit);
+  busy = false; await busyLoop;
+  await lead.stop();
 
   // ── 4. A tampered download ────────────────────────────────────────────────
   console.log('\nThe download was tampered with');
@@ -238,7 +314,7 @@ try {
   n.send({ type: 'bridgeUpdateApply' });
   const cannot = await n.waitFor((m) => m.type === 'bridgeUpdate', 4000, at);
   check('asked anyway, it says it cannot', !!cannot && cannot.can === false && cannot.state === 'none', cannot);
-  check('and touches nothing', fs.readFileSync(n.target).equals(OLD) && !fs.existsSync(path.join(n.dir, 'Pinako', 'bridge-update.json')));
+  check('and touches nothing', fs.readFileSync(n.target).equals(OLD) && !fs.readdirSync(path.join(n.dir, 'Pinako')).some((f) => f.startsWith('bridge-update')));
   await n.stop();
 
   // ── 7. --diag names the version and the trust ─────────────────────────────
@@ -249,6 +325,13 @@ try {
   check('says it trusts the built-in keys, and which line', d1.includes('update-trust: production (line 1)'), d1);
   const d2 = diag({ PINAKO_UPDATE_TEST_TRUST: path.join(a.dir, 'test-trust.json') });
   check('a test trust says so', d2.includes('update-trust: TEST'), d2);
+  // A PACKAGED program never reads that file: nothing outside a released build
+  // can change what it trusts. (process.pkg is what a packaged build has.)
+  const preload = path.join(ROOT, 'as-packaged.mjs');
+  fs.writeFileSync(preload, 'process.pkg = { entrypoint: "x" };\n');
+  const d3 = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, HOST_JS, '--diag'],
+    { env: { ...baseEnv, APPDATA: ROOT, PINAKO_UPDATE_TEST_TRUST: path.join(a.dir, 'test-trust.json') }, encoding: 'utf8', timeout: 60_000 }).stdout.split(/\r?\n/);
+  check('a packaged build ignores the test trust file', d3.includes('packaged: yes') && d3.includes('update-trust: production (line 1)') && !d3.includes('update-trust: TEST'), d3);
 } finally {
   for (const c of live) { try { c.kill(); } catch (_) {} }
   await new Promise((r) => server.close(r));

@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 import pkg from './package.json' with { type: 'json' };
 import { PINAKO_ICONS } from './icons.js';
 import { createUpdater } from './update/updater.js';
-import { PRODUCTION_TRUST, readTestTrust, platformKey as updatePlatformKey } from './update/trust.js';
+import { PRODUCTION_TRUST, readTestTrust, trustLineOf, platformKey as updatePlatformKey } from './update/trust.js';
 
 // ─── Debug log file ───────────────────────────────────────────────────────────
 // Cross-platform log path (host.js is bundled independently — no import from setup/paths.js)
@@ -799,7 +799,9 @@ const HOST_PROTOCOL_TYPES = new Set([
 // leader-side ordering matters when multiple AI clients race the same browser.
 const forwarders = new Map();    // browserId -> { sseRes, heartbeatTimer }
 const browserQueues = new Map(); // browserId -> Promise (serialization chain)
-const SSE_HEARTBEAT_MS = 25_000;
+// (A test build or a test run may shorten it, to prove a heartbeat is not work.)
+const SSE_HEARTBEAT_MS = (UPDATE_TRUST.test && UPDATE_TRUST.timings && UPDATE_TRUST.timings.sseHeartbeatMs > 0)
+  ? UPDATE_TRUST.timings.sseHeartbeatMs : 25_000;
 
 // ─── Native Messaging write ───────────────────────────────────────────────────
 // Chrome NM protocol: 4-byte LE length prefix + UTF-8 JSON body.
@@ -1004,7 +1006,7 @@ if (process.argv.includes('--diag')) {
     // The self-update runs a downloaded build with --diag before it lets it
     // in, and reads these two lines (update/updater.js, setup/update-release.js).
     `version: ${pkg.version}\n` +
-    `update-trust: ${UPDATE_TRUST.test ? 'TEST' : `production (line ${UPDATE_TRUST.line})`}\n` +
+    `${trustLineOf(UPDATE_TRUST)}\n` +
     `node:sqlite: ${sqliteState}\n` +
     `hook-runner: ${HOOK_NAMES.join(', ')}\n`
   );
@@ -1949,7 +1951,6 @@ function _scheduleSseReconnect() {
 }
 
 function _handleSseEvent(eventText) {
-  _lastBridgeActivityAt = Date.now();   // the leader asked this forwarder for something
   // SSE event format: "event: name\ndata: payload" terminated by "\n\n".
   // Lines starting with ":" are comments (heartbeats); skip them.
   const lines = eventText.split('\n');
@@ -1961,6 +1962,11 @@ function _handleSseEvent(eventText) {
     else if (line.startsWith('data: ')) dataParts.push(line.slice(6));
   }
   if (eventName === 'ready') return;
+  // For the self-update's quiet moment: the leader asked this forwarder for
+  // something. Only real work counts. The leader's heartbeat (a comment line,
+  // every 25 seconds) must not, or a forwarder would never be quiet and would
+  // never restart onto a new build.
+  if (eventName === 'relay' || eventName === 'agentCommand' || eventName === 'applyEdit') _lastBridgeActivityAt = Date.now();
   // Host-extension relay (see sendToConnection): write the message to our
   // extension, remembering its requestId so the reply goes back to the leader.
   // This file's own message types never ride it.
@@ -6884,6 +6890,7 @@ const UPDATE_TIMING = Object.freeze({
   tickMs: 3600_000,              // look again (update/updater.js decides whether a fetch is due)
   pollMs: 10_000,                // tell Pinako what changed; end at a quiet moment
   quietMs: 60_000,
+  leaveMs: 250,                  // between saying "restarting" and ending, so the message gets out
   cleanAfterMs: 120_000,
   ...((UPDATE_TRUST.test && UPDATE_TRUST.timings) || {}),
 });
@@ -6920,19 +6927,37 @@ function _onBridgeUpdateMessage(msg) {
 
 function _bridgeIsQuiet() {
   if (pendingEdits.size > 0 || _httpInFlight > 0 || _extHasPendingWork()) return false;
-  return Date.now() - _lastBridgeActivityAt >= UPDATE_TIMING.quietMs;
+  const t = Date.now();
+  // A relayed request this forwarder's extension has not answered yet.
+  for (const expiresAt of relayedHere.values()) if (expiresAt > t) return false;
+  return t - _lastBridgeActivityAt >= UPDATE_TIMING.quietMs;
 }
 
+let _selfUpdateLeaving = false;
 function _selfUpdatePoll() {
   if (!_updater) return;
+  // An update cut off half way can leave no program at the path: put it back.
+  try { _updater.recover(); } catch (_) {}
   _sendBridgeUpdate();
-  if (_stdinEnded) return;   // the browser is gone: this process is already on its way out
+  if (_stdinEnded || _selfUpdateLeaving) return;   // already on its way out
   let pending = null;
   try { pending = _updater.restartPending(); } catch (_) {}
   if (!pending || !_bridgeIsQuiet()) return;
-  log(`[${process.pid}] exiting so Bridge ${pending.version} takes over (this one is ${pkg.version}). Nothing was in progress.`);
+  _selfUpdateLeaving = true;
   try { nmWrite({ type: 'bridgeUpdate', ...(_bridgeUpdateStatus() || { can: true }), state: 'restarting', version: pending.version }); } catch (_) {}
-  setTimeout(() => process.exit(0), 250);
+  // The short wait lets that last message out. Something can arrive in it:
+  // look again at the moment of leaving, and stay if it did.
+  setTimeout(() => {
+    if (!_bridgeIsQuiet()) {
+      _selfUpdateLeaving = false;
+      log(`[${process.pid}] not exiting for Bridge ${pending.version} after all: a request arrived at the last moment. It will try again when things are quiet.`);
+      _lastBridgeUpdateSent = '';   // Pinako heard "restarting": tell it where things stand
+      _sendBridgeUpdate();
+      return;
+    }
+    log(`[${process.pid}] exiting so Bridge ${pending.version} takes over (this one is ${pkg.version}). Nothing was in progress.`);
+    process.exit(0);
+  }, UPDATE_TIMING.leaveMs);
 }
 
 if (!BRIDGE_URL && !HOOK_NAME) {

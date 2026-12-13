@@ -43,6 +43,15 @@ export const PRODUCTION_TRUST = Object.freeze({
   test: false,
 });
 
+/**
+ * The line a build's --diag prints about what it trusts. The self-update and
+ * the release tool both read it from a build before they let it in or sign it:
+ * a released Bridge and a test build never replace each other.
+ */
+export function trustLineOf(trust) {
+  return `update-trust: ${trust && trust.test === true ? 'TEST' : `production (line ${trust.line})`}`;
+}
+
 /** `${platform}-${arch}` as the lists name it: win32-x64, linux-x64, darwin-arm64. */
 export function platformKey(platform = process.platform, arch = process.arch) {
   return `${platform}-${arch}`;

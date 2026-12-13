@@ -22,7 +22,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sig
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SIGN_CONTEXT, MANIFEST_SCHEMA, verifyEnvelope, readRelease, parseVersion, compareVersions } from '../update/manifest.js';
-import { PRODUCTION_TRUST, readTestTrust } from '../update/trust.js';
+import { PRODUCTION_TRUST, readTestTrust, trustLineOf } from '../update/trust.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
@@ -176,7 +176,7 @@ function cmdSign(args) {
     if (key === `${process.platform}-${process.arch}`) {
       const diag = diagOf(file);
       if (!diag.includes(`version: ${version}`)) die(`${file} is not version ${version} (its --diag says: ${diag.find((l) => l.startsWith('version:')) || 'nothing'}).`);
-      const wanted = trust.test ? 'update-trust: TEST' : `update-trust: production (line ${trust.line})`;
+      const wanted = trustLineOf(trust);
       if (!diag.includes(wanted)) die(`${file} --diag does not say "${wanted}". ${trust.test ? '' : 'A test build must never be published.'}`);
     }
     const name = assetName(key);
@@ -204,12 +204,19 @@ function cmdSign(args) {
   });
   const text = signPayload(payload, privatePem, keyId);
 
-  // Read it back the way a Bridge would, as the version just before this one.
+  // Read it back the way a Bridge would: as the oldest Bridge the list lets
+  // in (--min-from, else the first version of this line). When that Bridge is
+  // older than this release it must be offered the build; when it is not
+  // (X.0.0 itself, or --min-from equal to the version) the list must at least
+  // be read without a refusal.
   const check = verifyEnvelope(Buffer.from(text, 'utf8'), trust.keys);
   if (!check.ok) die(`The list just written does not verify (${check.code}). Nothing was saved.`);
+  const probe = args['min-from'] !== undefined ? String(args['min-from']) : `${parseVersion(version)[0]}.0.0`;
+  if (compareVersions(probe, version) > 0) die(`--min-from ${probe} is newer than the version being released (${version}): no Bridge could take it.`);
   for (const key of Object.keys(assets)) {
-    const r = readRelease(check.payload, { trust, currentVersion: `${parseVersion(version)[0]}.0.0`, platformKey: key });
-    if (!r.ok || !r.update) die(`The list just written would be refused for ${key} (${r.code || r.reason}). Nothing was saved.`);
+    const r = readRelease(check.payload, { trust, currentVersion: probe, platformKey: key });
+    const wantsUpdate = compareVersions(probe, version) < 0;
+    if (!r.ok || (wantsUpdate && !r.update)) die(`The list just written would be refused for ${key} (${r.code || r.reason}). Nothing was saved.`);
   }
 
   fs.mkdirSync(path.dirname(out), { recursive: true });
@@ -229,16 +236,19 @@ function cmdVerify(args) {
   const payload = JSON.parse(env.payload.toString('utf8'));
   console.log(`\n  Signature good (key ${env.keyId}).`);
   console.log(`  ${payload.product}, line ${payload.line}, version ${payload.version}, published ${payload.published}`);
+  const missing = [];
   for (const [key, a] of Object.entries(payload.assets || {})) {
     let note = '';
     if (typeof args.assets === 'string') {
       const file = path.join(path.resolve(args.assets), assetName(key));
-      if (!fs.existsSync(file)) note = '  (file not found here)';
+      if (!fs.existsSync(file)) { note = '  (FILE NOT FOUND HERE)'; missing.push(file); }
       else if (fs.statSync(file).size !== a.size || sha256File(file) !== a.sha256) die(`${file} is NOT the file the list describes.`);
       else note = '  (file matches)';
     }
     console.log(`    ${key}: ${a.url}${note}`);
   }
+  // Asked to compare the files and one is not there: that is not a pass.
+  if (missing.length) die(`NOT CHECKED: ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} not there, so the list could not be compared with the build${missing.length === 1 ? '' : 's'}.`);
   console.log('');
 }
 

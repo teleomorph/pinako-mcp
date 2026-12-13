@@ -53,13 +53,15 @@ export function deleteOldCopies(file) {
   }
 }
 
-// An installer closed between the two renames leaves no file at `file` and the
-// working one under its old name: put the newest of those back.
-function recover(file) {
-  if (fs.existsSync(file)) return;
+// An installer (or the Bridge's own updater) stopped between the two renames
+// leaves no file at `file` and the working one under its old name: put the
+// newest of those back. True when one was put back.
+export function recover(file) {
+  if (fs.existsSync(file)) return false;
   const stamp = (p) => Number(p.slice(p.lastIndexOf('-') + 1));
   const newest = oldCopies(file).sort((a, b) => stamp(b) - stamp(a))[0];
-  if (newest) { try { renameRetry(newest, file); } catch (_) {} }
+  if (!newest) return false;
+  try { renameRetry(newest, file); return true; } catch (_) { return false; }
 }
 
 // New files an interrupted run never moved in. Only stale ones: a second

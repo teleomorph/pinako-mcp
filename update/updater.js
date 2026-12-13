@@ -14,13 +14,20 @@
  *      gave. This is the check that decides.
  *   4. Windows, once releases are signed: it must carry Pinako's code-signing
  *      identity (update/authenticode.js).
- *   5. Run the new file once with --diag: it must start and say it is the
- *      version the list promised.
+ *   5. Run the new file once with --diag: it must start, say it is the version
+ *      the list promised, and be the same kind of build as this one (a released
+ *      Bridge never takes a test build).
  *   6. Only then: rename the running program aside and the new one into place
  *      (setup/replace-binary.js). The running process keeps running from the
  *      renamed file; whatever starts next gets the new one.
  * Any failure deletes the download, leaves the old program exactly where it
  * was, and is reported. Nothing is ever run that did not pass 1 to 4.
+ *
+ * AUTOMATIC AND ASKED-FOR TRIES ARE TOLD APART. An automatic try (tick) obeys
+ * the person's switch up to the moment of the swap, waits longer after each
+ * failure, stays quiet about its first failure, and never installs a version
+ * this computer was taken back from. A try the person asked for (apply) does
+ * none of that: it runs now and says at once what went wrong.
  *
  * It never restarts anything. host.js decides when this process may end so the
  * new build takes over (a quiet moment; see "Self-update" there).
@@ -36,12 +43,13 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { readManifest, allowedUrl, compareVersions, parseVersion, MAX_MANIFEST_BYTES } from './manifest.js';
 import { checkWindowsSignature } from './authenticode.js';
-import { swapIn } from '../setup/replace-binary.js';
+import { trustLineOf } from './trust.js';
+import { swapIn, recover as putProgramBack } from '../setup/replace-binary.js';
 
 export const DEFAULT_TIMINGS = Object.freeze({
   checkEveryMs: 12 * 3600_000,    // the list is fetched at most this often, per computer
   retryEveryMs: 30 * 60_000,      // after a fetch that failed
-  autoRetryMs: 6 * 3600_000,      // an automatic install that failed is not retried sooner
+  autoRetryMs: 6 * 3600_000,      // an automatic install that failed waits this long, then 4x, then 12x
   manifestTimeoutMs: 20_000,
   downloadIdleMs: 60_000,         // no bytes for this long: give up
   downloadTotalMs: 30 * 60_000,
@@ -49,10 +57,30 @@ export const DEFAULT_TIMINGS = Object.freeze({
   lockStaleMs: 45 * 60_000,
 });
 
+// 6 hours, a day, three days: a release that keeps failing on one computer is
+// about 90 MB a try.
+const AUTO_RETRY_STEPS = Object.freeze([1, 4, 12]);
+
+/**
+ * An automatic try that fails is not shown the first time (one dropped
+ * connection is not news). From this many failures in a row for one version,
+ * Pinako is told. A try the person asked for is always shown at once.
+ */
+export const FAIL_NOTICE_AFTER = 2;
+
 const MAX_REDIRECTS = 5;
-const STATE_FILE = 'bridge-update.json';
-const LOCK_FILE = 'bridge-update.lock';
 const USER_AGENT = 'pinako-ai-bridge-updater';
+
+/**
+ * The state file and the lock, named by release line and by kind of build, so
+ * a test build's or another line's notes can never make this Bridge refuse a
+ * real list (its "newest version seen" would be theirs).
+ */
+export function stateNames(trust) {
+  const line = Number.isInteger(trust && trust.line) ? trust.line : 0;
+  const tag = `${trust && trust.test === true ? 'test-' : ''}${line}`;
+  return { state: `bridge-update-${tag}.json`, lock: `bridge-update-${tag}.lock` };
+}
 
 class Refusal extends Error {
   constructor(code, message) { super(message || code); this.code = code; }
@@ -60,24 +88,62 @@ class Refusal extends Error {
 const refusal = (code, message) => new Refusal(code, message);
 
 const isObj = (o) => !!o && typeof o === 'object' && !Array.isArray(o);
+const posInt = (n) => Number.isInteger(n) && n > 0;
+const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch (_) {} };
+
+// What Pinako is shown as the reason: capitals, digits and underscores only.
+const cleanCode = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 40);
+
+/**
+ * Why something failed, as a short code. A failed `fetch` says only "fetch
+ * failed"; the real reason (no such host, a certificate this program does not
+ * trust, a reset connection) is in its `cause`.
+ */
+function failureCode(e, fallback) {
+  if (e instanceof Refusal) return e.code;
+  if (e && typeof e.code === 'string' && e.code) return cleanCode(e.code) || fallback;
+  const cause = e && e.cause;
+  const why = cause && typeof cause.code === 'string' ? cleanCode(cause.code) : '';
+  return why ? `NET_${why}`.slice(0, 40) : fallback;
+}
+function failureText(e) {
+  const msg = (e && e.message) || String(e);
+  const cause = e && e.cause;
+  const why = cause && (cause.code || cause.message);
+  return (why && !msg.includes(String(why))) ? `${msg} (${why})` : msg;
+}
 
 // ── The shared state file ────────────────────────────────────────────────────
 // { lastCheckAt, lastTryAt, highestSeen, available: { version, published },
-//   auto, installed: { version, at, from }, lastError: { code, at, version } }
+//   auto, installed: { version, at, from, path },
+//   lastError: { code, at, version, count, manual }, skipAuto: { version, at } }
 // It lives in the person's own folder and is trusted no further than "what this
 // computer last saw": it never decides what is downloaded or run.
-function readStateFile(dir) {
+//
+// ONLY "there is no file" is an empty state. A file that is there and cannot be
+// read, or is not a state file, is UNKNOWN: it may hold the person's "off"
+// switch, so nothing installs by itself and it is not written over.
+function readStateFile(file) {
+  let text = null;
+  for (let i = 0; ; i++) {
+    try { text = fs.readFileSync(file, 'utf8'); break; } catch (e) {
+      if (e && e.code === 'ENOENT') return { kind: 'missing', state: {} };
+      // A backup or a scanner can hold a file for a moment.
+      if (i >= 2) return { kind: 'unreadable', state: {}, why: (e && e.code) || 'it could not be read' };
+      sleepSync(25);
+    }
+  }
   try {
-    const o = JSON.parse(fs.readFileSync(path.join(dir, STATE_FILE), 'utf8'));
-    return isObj(o) ? o : {};
-  } catch (_) { return {}; }
+    const o = JSON.parse(text);
+    if (isObj(o)) return { kind: 'ok', state: o };
+  } catch (_) {}
+  return { kind: 'garbage', state: {}, why: 'it is not a state file' };
 }
 
-function writeStateFile(dir, state) {
-  const file = path.join(dir, STATE_FILE);
+function writeStateFile(file, state) {
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify(state), 'utf8');
     fs.renameSync(tmp, file);
     return true;
@@ -92,6 +158,11 @@ const pidAlive = (pid) => {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 };
 
+const samePath = (a, b, platform) => {
+  const norm = (p) => { const r = path.resolve(String(p)); return platform === 'win32' ? r.toLowerCase() : r; };
+  return norm(a) === norm(b);
+};
+
 function hashFile(file) {
   return new Promise((resolve, reject) => {
     const h = createHash('sha256');
@@ -102,13 +173,19 @@ function hashFile(file) {
   });
 }
 
-/** Run the new program once: it must start and name the promised version. */
-export function runSelfTest(file, version, timeoutMs) {
+/**
+ * Run the new program once: it must start, name the promised version and, when
+ * `trustLine` is given, say that line about what it trusts (update/trust.js
+ * trustLineOf). That last check is what keeps a test build out of a released
+ * Bridge even if one were ever signed into a real list by mistake.
+ */
+export function runSelfTest(file, version, timeoutMs, trustLine, run = execFile) {
   return new Promise((resolve, reject) => {
-    execFile(file, ['--diag'], { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 }, (err, stdout) => {
+    run(file, ['--diag'], { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 }, (err, stdout) => {
       if (err) return reject(refusal('SELF_TEST_FAILED', `The new build did not start (${err.code || err.message}).`));
       const lines = String(stdout).split(/\r?\n/).map((l) => l.trim());
       if (!lines.includes(`version: ${version}`)) return reject(refusal('SELF_TEST_FAILED', 'The new build is not the version the release list promised.'));
+      if (trustLine && !lines.includes(trustLine)) return reject(refusal('SELF_TEST_FAILED', 'The new build is not the kind of build this Bridge takes (a released Bridge never takes a test build).'));
       resolve();
     });
   });
@@ -124,7 +201,8 @@ export function runSelfTest(file, version, timeoutMs) {
  *   log(msg)
  *   autoDefault     install without asking when the person has not chosen (false)
  *   onChange()      called whenever status() would answer differently
- *   Test seams: fetchImpl, selfTest, checkSignature, swap, now, timings, platform
+ *   Test seams: fetchImpl, selfTest, checkSignature, swap, now, timings,
+ *   platform, startedAt (when this process started)
  */
 export function createUpdater(opts) {
   const {
@@ -140,32 +218,72 @@ export function createUpdater(opts) {
     platform = process.platform,
   } = opts;
   const timings = { ...DEFAULT_TIMINGS, ...(opts.timings || {}) };
-  const startedAt = now();
+  // When THIS PROCESS started, not when this object was made: an old process
+  // that is slow to get here must not take itself for one started after an
+  // install.
+  const startedAt = Number.isFinite(opts.startedAt) ? opts.startedAt : Date.now() - process.uptime() * 1000;
+  const names = stateNames(trust);
+  const statePath = path.join(stateDir, names.state);
+  const lockPath = path.join(stateDir, names.lock);
 
   // What THIS process is doing. Everything else is read from the state file.
   let phase = 'idle';            // idle | checking | downloading | verifying | failed
   let phaseVersion = '';
   let progress = 0;
   let failCode = '';
+  let failShown = false;         // the failure in `phase` is one Pinako is told about
   let busy = false;
+  let manualNow = false;         // the try in flight is one the person asked for
+  let stopAuto = null;           // ends an automatic download when the switch goes off
+  let pendingAuto = null;        // the person's switch, when it could not be written yet
+  let installedHere = null;      // this process's own install, in case the state file could not take it
+  let memFail = { version: '', count: 0 };
+  let stateTrouble = '';
+  let rolledBackSeen = '';       // a version this computer was taken back from (see restartPending)
+  let rolledBackSaved = '';
 
   function setPhase(next, extra = {}) {
     phase = next;
     if (extra.version !== undefined) phaseVersion = extra.version;
     progress = extra.progress !== undefined ? extra.progress : 0;
     failCode = extra.code || '';
+    failShown = extra.shown === true;
     try { onChange(); } catch (_) {}
   }
 
-  const readState = () => readStateFile(stateDir);
-  function patchState(fn) {
-    const st = readState();
-    fn(st);
-    writeStateFile(stateDir, st);
-    return st;
+  // { st, known }. Not known = the file is there and says nothing we can use.
+  function loadState() {
+    const r = readStateFile(statePath);
+    const known = r.kind === 'ok' || r.kind === 'missing';
+    if (known) stateTrouble = '';
+    else if (stateTrouble !== r.kind) {
+      stateTrouble = r.kind;
+      log(`[update] ${names.state} cannot be used (${r.why}). Nothing installs by itself until it can, and it is left as it is.`);
+    }
+    return { st: r.state, known, kind: r.kind };
   }
 
-  const isAuto = (st) => (typeof st.auto === 'boolean' ? st.auto : autoDefault);
+  /**
+   * Change the state file. False when nothing was written. An unreadable file
+   * is never written over; one that is not a state file is replaced only by
+   * something the person asked for (`person`).
+   */
+  function patchState(fn, { person = false } = {}) {
+    const r = loadState();
+    if (r.kind === 'unreadable' || (r.kind === 'garbage' && !person)) return false;
+    const st = r.st;
+    if (pendingAuto !== null) st.auto = pendingAuto;
+    fn(st);
+    if (!writeStateFile(statePath, st)) return false;
+    pendingAuto = null;
+    return true;
+  }
+
+  const isAuto = (r) => {
+    if (pendingAuto !== null) return pendingAuto;
+    if (!r.known) return false;
+    return typeof r.st.auto === 'boolean' ? r.st.auto : autoDefault;
+  };
 
   // Shown, never acted on.
   function cachedAvailable(st) {
@@ -173,20 +291,45 @@ export function createUpdater(opts) {
     return (parseVersion(v) && compareVersions(v, currentVersion) > 0) ? { version: v } : null;
   }
 
+  const retryWait = (count) => timings.autoRetryMs * AUTO_RETRY_STEPS[Math.min(posInt(count) ? count : 1, AUTO_RETRY_STEPS.length) - 1];
+
+  // The newest install on record: the shared file's, or this process's own.
+  function installRecord(st) {
+    const ok = (i) => isObj(i) && parseVersion(i.version) && Number.isFinite(i.at);
+    const a = ok(st.installed) ? st.installed : null;
+    const b = ok(installedHere) ? installedHere : null;
+    if (a && b) return compareVersions(b.version, a.version) > 0 ? b : a;
+    return a || b;
+  }
+
   /**
-   * A newer build is in place and this process is still the old one.
-   * A record that says so about a process that started AFTER the install is
-   * wrong (the install was undone, or an older installer ran since): it is
-   * dropped, or this Bridge would restart for it forever.
+   * A newer build is in place and this process is still the old one: it should
+   * end at a quiet moment. { version } or null.
+   *
+   * An old build that finds itself started AFTER a newer one was installed at
+   * its own path was put back on purpose (the person reinstalled the older
+   * build, most likely because the newer one did not work). It must not end
+   * itself for that record, and it must not fetch that version again by itself:
+   * `skipAuto` remembers it. The record itself is left alone: other processes
+   * may still be waiting on it. "Update now" and any newer version still work.
    */
   function restartPending() {
-    const st = readState();
-    const inst = st.installed;
-    if (!isObj(inst) || !parseVersion(inst.version)) return null;
+    const { st } = loadState();
+    const inst = installRecord(st);
+    if (!inst) return null;
     if (compareVersions(inst.version, currentVersion) <= 0) return null;
-    if (!Number.isFinite(inst.at) || inst.at <= startedAt) {
-      patchState((s) => { delete s.installed; });
-      log(`[update] dropped a stale record of ${inst.version}: this ${currentVersion} started after it.`);
+    // Another copy of the Bridge, in another folder, installed that one.
+    if (typeof inst.path === 'string' && inst.path && !samePath(inst.path, targetPath, platform)) return null;
+    if (inst.at > now() + 60_000) return null;   // a clock that went backwards: not a record to act on
+    if (inst.at <= startedAt) {
+      if (rolledBackSeen !== inst.version) {
+        rolledBackSeen = inst.version;
+        log(`[update] this ${currentVersion} was started after ${inst.version} was installed here, so this computer was taken back from ${inst.version}. It will not be installed again by itself; "Update now" still installs it.`);
+      }
+      if (rolledBackSaved !== inst.version) {
+        if ((isObj(st.skipAuto) && st.skipAuto.version === inst.version)
+            || patchState((s) => { s.skipAuto = { version: inst.version, at: now() }; })) rolledBackSaved = inst.version;
+      }
       return null;
     }
     if (!fs.existsSync(targetPath)) return null;
@@ -244,7 +387,7 @@ export function createUpdater(opts) {
    */
   async function check({ force = false } = {}) {
     if (!Array.isArray(trust.keys) || trust.keys.length === 0) return { ok: false, code: 'NO_TRUSTED_KEYS', message: 'This Bridge has no update keys built in.' };
-    const before = readState();
+    const before = loadState().st;
     const t = now();
     if (!force) {
       const fresh = (at, every) => Number.isFinite(at) && t >= at && t - at < every;
@@ -264,7 +407,7 @@ export function createUpdater(opts) {
         lastFailure = r;
         log(`[update] list refused (${r.code}): ${r.message}`);
       } catch (e) {
-        lastFailure = { ok: false, code: e.code || 'NETWORK', message: e.message || String(e) };
+        lastFailure = { ok: false, code: failureCode(e, 'NETWORK'), message: failureText(e) };
         log(`[update] list not read (${lastFailure.code}): ${lastFailure.message}`);
       }
     }
@@ -276,19 +419,19 @@ export function createUpdater(opts) {
     patchState((s) => {
       s.lastCheckAt = t;
       delete s.lastTryAt;
-      if (verdict.update) {
-        s.available = { version: verdict.update.version, published: verdict.update.published };
-        if (!parseVersion(s.highestSeen) || compareVersions(verdict.update.version, s.highestSeen) > 0) s.highestSeen = verdict.update.version;
-      } else {
-        delete s.available;
-      }
+      // The newest version this computer has been shown, also when this Bridge
+      // cannot take it by itself (the installer must, or there is no build for
+      // this computer): an older list replayed later is still a step back.
+      const seen = verdict.update ? verdict.update.version : verdict.version;
+      if (parseVersion(seen) && (!parseVersion(s.highestSeen) || compareVersions(seen, s.highestSeen) > 0)) s.highestSeen = seen;
+      if (verdict.update) s.available = { version: verdict.update.version, published: verdict.update.published };
+      else delete s.available;
     });
     if (showChecking) setPhase('idle');
     return verdict;
   }
 
   // ── The lock: one download at a time on this computer ─────────────────────
-  const lockPath = path.join(stateDir, LOCK_FILE);
   function takeLock() {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -313,6 +456,26 @@ export function createUpdater(opts) {
     } catch (_) {}
   }
 
+  /**
+   * A swap that was cut off between its two renames (the computer lost power,
+   * the process was ended) leaves NO program at the path and the working one
+   * under its ".old-" name: nothing can start the Bridge until it is put back.
+   * Only when nobody is in the middle of a swap (the lock). True when a
+   * program was put back.
+   */
+  function recover(haveLock = false) {
+    if (fs.existsSync(targetPath)) return false;
+    if (!haveLock && !takeLock()) return false;
+    try {
+      if (fs.existsSync(targetPath)) return false;
+      const back = putProgramBack(targetPath) === true;
+      if (back) log('[update] the Bridge program was missing from its place (an update was cut off half way). The last working copy is back.');
+      return back;
+    } catch (_) { return false; } finally {
+      if (!haveLock) releaseLock();
+    }
+  }
+
   // ── Download ───────────────────────────────────────────────────────────────
   async function download(up, staged) {
     const ac = new AbortController();
@@ -321,13 +484,16 @@ export function createUpdater(opts) {
     const kick = () => { clearTimeout(idle); idle = setTimeout(() => ac.abort(), timings.downloadIdleMs); };
     let fh = null;
     let lastShown = 0;
+    let done = false;
+    let switchedOff = false;
+    stopAuto = () => { if (manualNow) return; switchedOff = true; ac.abort(); };
     try {
+      switchStillOn();   // switched off since this try began: do not even start
       kick();
       const res = await openUrl(up.url, { signal: ac.signal, accept: 'application/octet-stream' });
-      if (res.status !== 200 || !res.body) { try { if (res.body) await res.body.cancel(); } catch (_) {} throw refusal('DOWNLOAD_HTTP', `HTTP ${res.status}`); }
+      if (res.status !== 200 || !res.body) throw refusal('DOWNLOAD_HTTP', `HTTP ${res.status}`);
       const len = res.headers.get('content-length');
       if (len !== null && !res.headers.get('content-encoding') && Number(len) !== up.size) {
-        try { await res.body.cancel(); } catch (_) {}
         throw refusal('SIZE_MISMATCH', 'The download is not the size the release list promised.');
       }
       // 'wx': a new file of its own, never one that exists.
@@ -343,13 +509,26 @@ export function createUpdater(opts) {
       }
       if (got !== up.size) throw refusal('SIZE_MISMATCH', 'The download is smaller than the release list promised.');
       await fh.sync();
+      done = true;
     } catch (e) {
+      if (switchedOff) throw refusal('SWITCHED_OFF', 'Automatic updates were switched off while this one was downloading.');
+      if (e instanceof Refusal) throw e;
       if (ac.signal.aborted) throw refusal('DOWNLOAD_TIMEOUT', 'The download took too long.');
       throw e;
     } finally {
+      stopAuto = null;
       clearTimeout(total); clearTimeout(idle);
+      // Whatever stopped it, the connection is not left open behind it.
+      if (!done) { try { ac.abort(); } catch (_) {} }
       if (fh) { try { await fh.close(); } catch (_) {} }
     }
+  }
+
+  // An automatic try obeys the switch until the last moment; an unknown state
+  // file counts as "off". A try the person asked for is not stopped by it.
+  function switchStillOn() {
+    if (manualNow) return;
+    if (!isAuto(loadState())) throw refusal('SWITCHED_OFF', 'Automatic updates were switched off before this one was installed.');
   }
 
   /**
@@ -357,19 +536,34 @@ export function createUpdater(opts) {
    * build is in place; { ok: true, installed: false, reason } when there was
    * nothing to take; { ok: false, code, message } when it was refused, with
    * the old program untouched.
+   *
+   * `manual` (the default) = the person asked for it. tick() passes false.
    */
-  async function apply() {
-    if (busy) return { ok: false, code: 'BUSY', message: 'An update is already being installed.' };
+  async function apply({ manual = true } = {}) {
+    if (busy) {
+      // The person asked while an automatic try is running: that try is now theirs.
+      if (manual === true) manualNow = true;
+      return { ok: false, code: 'BUSY', message: 'An update is already being installed.' };
+    }
     busy = true;
+    manualNow = manual === true;
     let staged = null;
     let locked = false;
     let version = '';
     try {
       locked = takeLock();
       if (!locked) return { ok: false, code: 'BUSY', message: 'An update is already being installed.' };
+      recover(true);
 
       const c = await check({ force: true });
-      if (!c.ok) throw refusal(c.code, c.message);
+      if (!c.ok) {
+        // No build was tried, so this is not a failure of one: it must not
+        // replace the record that holds an automatic retry back. An automatic
+        // try treats it as any failed check (quiet); the person is told.
+        log(`[update] not installed (${c.code}): the release list could not be used. The Bridge on this computer is unchanged.`);
+        if (manualNow) setPhase('failed', { code: c.code, version: '', shown: true });
+        return { ok: false, code: c.code, message: c.message };
+      }
       if (!c.update) return { ok: true, installed: false, reason: c.reason || 'UP_TO_DATE' };
       const up = c.update;
       version = up.version;
@@ -380,6 +574,7 @@ export function createUpdater(opts) {
       setPhase('downloading', { version, progress: 0 });
       staged = `${targetPath}.new-${process.pid}${now()}`;
       await download(up, staged);
+      switchStillOn();
 
       setPhase('verifying', { version });
       const st = fs.statSync(staged);
@@ -393,46 +588,85 @@ export function createUpdater(opts) {
       }
       if (platform !== 'win32') fs.chmodSync(staged, 0o755);
 
-      await selfTest(staged, up.version, timings.selfTestMs);
+      await selfTest(staged, up.version, timings.selfTestMs, trustLineOf(trust));
 
+      switchStillOn();            // the last moment the switch can stop an automatic try
       swap(targetPath, staged);   // throws with the old program back in place
       staged = null;
-      patchState((s) => {
-        s.installed = { version: up.version, at: now(), from: currentVersion };
+      installedHere = { version: up.version, at: now(), from: currentVersion, path: targetPath };
+      const saved = patchState((s) => {
+        s.installed = { ...installedHere };
         delete s.available;
         delete s.lastError;
-      });
+        delete s.skipAuto;
+      }, { person: manualNow });
+      if (!saved) log(`[update] ${names.state} could not be written. This process knows about the install; other Bridge processes will not until they restart.`);
+      memFail = { version: '', count: 0 };
+      rolledBackSeen = '';
       log(`[update] ${up.version} is in place (was ${currentVersion}). It takes over when this process ends.`);
       setPhase('idle');
       return { ok: true, installed: true, version: up.version };
     } catch (e) {
-      const code = (e && e.code && typeof e.code === 'string') ? e.code : 'UPDATE_FAILED';
-      const message = (e && e.message) || String(e);
       if (staged) { try { fs.unlinkSync(staged); } catch (_) {} }
-      patchState((s) => { s.lastError = { code, at: now(), version }; });
-      log(`[update] not installed (${code}): ${message}. The Bridge on this computer is unchanged.`);
-      setPhase('failed', { code, version });
+      const code = failureCode(e, 'UPDATE_FAILED');
+      const message = failureText(e);
+      if (code === 'SWITCHED_OFF' && !manualNow) {
+        log(`[update] ${version} was not installed: automatic updates were switched off first. The Bridge on this computer is unchanged.`);
+        setPhase('idle');
+        return { ok: true, installed: false, reason: 'SWITCHED_OFF' };
+      }
+      // A swap that could not put the old program back must not leave the path empty.
+      recover(true);
+      const wasManual = manualNow;
+      memFail = { version, count: memFail.version === version ? memFail.count + 1 : 1 };
+      let count = memFail.count;
+      let everManual = wasManual;
+      patchState((s) => {
+        const prev = (isObj(s.lastError) && s.lastError.version === version) ? s.lastError : null;
+        if (prev) {
+          count = Math.max(count, (posInt(prev.count) ? prev.count : 1) + 1);
+          if (prev.manual === true) everManual = true;
+        }
+        s.lastError = { code, at: now(), version, count, manual: everManual };
+      }, { person: wasManual });
+      memFail.count = count;
+      log(`[update] not installed (${code}): ${message.replace(/[.\s]+$/, '')}. The Bridge on this computer is unchanged.`);
+      setPhase('failed', { code, version, shown: everManual || count >= FAIL_NOTICE_AFTER });
       return { ok: false, code, message };
     } finally {
       if (locked) releaseLock();
       busy = false;
+      manualNow = false;
     }
   }
 
   /** The periodic step: check, and install when the person chose "automatically". */
   async function tick() {
+    recover();
+    if (!loadState().known) return { ok: false, code: 'STATE_UNREADABLE', message: 'The update notes on this computer cannot be read.' };
     const c = await check();
     if (!c.ok || !c.update) return c;
-    const st = readState();
-    if (!isAuto(st)) return c;
     if (restartPending()) return c;
+    const r = loadState();          // after restartPending: it may have written skipAuto
+    if (!isAuto(r)) return c;
+    const st = r.st;
+    // This computer was taken back from that version: only the person installs it again.
+    if (rolledBackSeen === c.update.version || (isObj(st.skipAuto) && st.skipAuto.version === c.update.version)) return c;
+    // It failed before: wait, longer each time. A time in the future (the clock
+    // was changed) holds nothing back.
     const le = st.lastError;
-    if (isObj(le) && le.version === c.update.version && Number.isFinite(le.at) && now() - le.at < timings.autoRetryMs) return c;
-    return apply();
+    const t = now();
+    if (isObj(le) && le.version === c.update.version && Number.isFinite(le.at) && le.at <= t && t - le.at < retryWait(le.count)) return c;
+    return apply({ manual: false });
   }
 
+  /** The person's switch. Off also stops an automatic download in flight. */
   function setAuto(on) {
-    patchState((s) => { s.auto = on === true; });
+    pendingAuto = on === true;
+    if (!patchState(() => {}, { person: true })) {
+      log(`[update] the switch (${pendingAuto ? 'on' : 'off'}) could not be written to ${names.state} yet. This process keeps to it and writes it when it can.`);
+    }
+    if (on !== true && busy && !manualNow && stopAuto) { try { stopAuto(); } catch (_) {} }
     try { onChange(); } catch (_) {}
   }
 
@@ -442,11 +676,16 @@ export function createUpdater(opts) {
    *   available    a newer build exists; nothing has been downloaded
    *   downloading  (progress 0..1) / verifying
    *   installed    the new build is in place and takes over at the next quiet moment
-   *   failed       (code) the last try was refused; the old Bridge is unchanged
+   *   failed       (code) the version on offer could not be installed; the old
+   *                Bridge is unchanged. Said at once when the person asked for
+   *                the install, and from the second failure in a row when it
+   *                was automatic. It stays until that version installs or a
+   *                newer one is on offer.
    */
   function status() {
-    const st = readState();
-    const out = { can: true, auto: isAuto(st), state: 'none', version: '' };
+    const r = loadState();
+    const st = r.st;
+    const out = { can: true, auto: isAuto(r), state: 'none', version: '' };
     if (phase === 'downloading' || phase === 'verifying') {
       out.state = phase; out.version = phaseVersion;
       if (phase === 'downloading') out.progress = Math.max(0, Math.min(1, progress));
@@ -455,8 +694,14 @@ export function createUpdater(opts) {
     const pending = restartPending();
     if (pending) { out.state = 'installed'; out.version = pending.version; return out; }
     const avail = cachedAvailable(st);
-    if (phase === 'failed') {
+    if (phase === 'failed' && failShown) {
       out.state = 'failed'; out.code = failCode; out.version = phaseVersion || (avail ? avail.version : '');
+      return out;
+    }
+    const le = st.lastError;
+    if (avail && isObj(le) && le.version === avail.version && typeof le.code === 'string' && le.code
+        && (le.manual === true || (posInt(le.count) && le.count >= FAIL_NOTICE_AFTER))) {
+      out.state = 'failed'; out.code = cleanCode(le.code); out.version = avail.version;
       return out;
     }
     if (avail) { out.state = 'available'; out.version = avail.version; }
@@ -465,14 +710,17 @@ export function createUpdater(opts) {
 
   /**
    * Old copies an earlier swap renamed aside, and downloads that never got in.
-   * One try each: a copy still running stays for next time.
+   * One try each: a copy still running stays for next time. Nothing at all
+   * while the program itself is missing: an old copy is then the only program
+   * there is (recover() puts it back).
    */
   function cleanOldCopies() {
+    if (!fs.existsSync(targetPath)) return;
     const dir = path.dirname(targetPath);
     const base = path.basename(targetPath);
-    let names = [];
-    try { names = fs.readdirSync(dir); } catch (_) { return; }
-    for (const n of names) {
+    let names2 = [];
+    try { names2 = fs.readdirSync(dir); } catch (_) { return; }
+    for (const n of names2) {
       const old = n.startsWith(`${base}.old-`) && /^\d+$/.test(n.slice(base.length + 5));
       const fresh = n.startsWith(`${base}.new-`) && /^\d+$/.test(n.slice(base.length + 5));
       if (!old && !fresh) continue;
@@ -484,5 +732,5 @@ export function createUpdater(opts) {
     }
   }
 
-  return { check, apply, tick, status, setAuto, restartPending, cleanOldCopies };
+  return { check, apply, tick, status, setAuto, restartPending, cleanOldCopies, recover };
 }

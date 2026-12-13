@@ -1,7 +1,12 @@
 // The Bridge's self-update believes a release list only when it is signed by a
 // built-in key, and only for this program, this release line and a newer
-// version (update/manifest.js). No network, no disk.
+// version (update/manifest.js). No network; the release tool's part uses a temp folder.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { sign as cryptoSign, createPrivateKey } from 'node:crypto';
 import { verifyEnvelope, readRelease, readManifest, allowedUrl, compareVersions, parseVersion, SIGN_CONTEXT, MAX_MANIFEST_BYTES } from '../update/manifest.js';
 import { PRODUCTION_TRUST, readTestTrust, platformKey } from '../update/trust.js';
@@ -88,6 +93,9 @@ assert.equal(code(read(payload(), { highestSeen: '1.3.9' })), 'UPDATE');
 assert.equal(code(read(payload(), { highestSeen: 'garbage' })), 'UPDATE');
 // Too old to take it by itself.
 assert.equal(code(read(payload({ minFrom: '1.3.8' }))), 'NEEDS_INSTALLER');
+// ...and it says which version that was, so the Bridge can remember having seen it.
+assert.equal(read(payload({ minFrom: '1.3.8' })).version, '1.3.9');
+assert.equal(read(payload(), { platformKey: 'darwin-arm64' }).version, '1.3.9');
 assert.equal(code(read(payload({ minFrom: '1.3.7' }))), 'UPDATE');
 assert.equal(code(read(payload({ minFrom: 'soon' }))), 'BAD_VERSION');
 
@@ -145,5 +153,49 @@ assert.equal(platformKey('win32', 'x64'), 'win32-x64');
 assert.equal(assetName('win32-x64'), 'pinako-mcp-service-win32-x64.exe');
 assert.equal(assetName('linux-x64'), 'pinako-mcp-service-linux-x64');
 assert.deepEqual([...SELF_UPDATE_PLATFORMS], ['win32-x64'], 'only Windows updates itself for now');
+
+// ── The release tool, run as it is run at a release ─────────────────────────
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinako-release-tool-'));
+  const TOOL = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'setup', 'update-release.js');
+  const run = (...args) => spawnSync(process.execPath, [TOOL, ...args], { encoding: 'utf8', timeout: 60_000 });
+  const keyFile = path.join(dir, 'key.pem');
+  fs.writeFileSync(keyFile, ours.privatePem);
+  const trustFile = path.join(dir, 'trust.json');
+  fs.writeFileSync(trustFile, JSON.stringify({ keys: [{ id: 't1', x: ours.x }], manifestUrls: ['http://127.0.0.1:1/l.json'], assetPrefix: 'http://127.0.0.1:1/dl/' }));
+  const build = path.join(dir, 'build.bin');
+  fs.writeFileSync(build, 'a build');
+  // A platform name no computer has, so the tool does not try to start the file.
+  const sign = (out, ...more) => run('sign', '--trust', trustFile, '--key', keyFile, '--key-id', 't1', '--asset', `testos-x64=${build}`,
+    '--out', path.join(dir, out), '--assets-out', path.join(dir, 'assets'), ...more);
+  const listed = (out) => JSON.parse(Buffer.from(JSON.parse(fs.readFileSync(path.join(dir, out), 'utf8')).signed, 'base64').toString('utf8'));
+
+  // A release that only newer Bridges may take by themselves is a valid one.
+  let r = sign('a.json', '--version', '1.3.9', '--min-from', '1.3.5');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(listed('a.json').minFrom, '1.3.5');
+  // So is the first version of a line, and a release nobody older may take by itself.
+  assert.equal(sign('b.json', '--version', '1.0.0').status, 0);
+  assert.equal(sign('c.json', '--version', '1.3.9', '--min-from', '1.3.9').status, 0);
+  assert.equal(sign('d.json', '--version', '1.3.9').status, 0);
+  // One that no Bridge at all could take is refused, and nothing is written.
+  r = sign('e.json', '--version', '1.3.9', '--min-from', '1.4.0');
+  assert.equal(r.status, 1);
+  assert.equal(fs.existsSync(path.join(dir, 'e.json')), false);
+
+  // verify: the list and the build agree.
+  r = run('verify', '--trust', trustFile, '--manifest', path.join(dir, 'a.json'), '--assets', path.join(dir, 'assets'));
+  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /file matches/);
+  // Asked to compare with a build that is not there: that is not a pass.
+  const empty = path.join(dir, 'empty'); fs.mkdirSync(empty);
+  r = run('verify', '--trust', trustFile, '--manifest', path.join(dir, 'a.json'), '--assets', empty);
+  assert.equal(r.status, 1); assert.match(r.stderr, /NOT CHECKED/);
+  // A different file under the right name.
+  fs.writeFileSync(path.join(empty, assetName('testos-x64')), 'another build');
+  r = run('verify', '--trust', trustFile, '--manifest', path.join(dir, 'a.json'), '--assets', empty);
+  assert.equal(r.status, 1); assert.match(r.stderr, /NOT the file/);
+  // Temp folder of this run only; nothing in it is linked anywhere.
+  fs.rmSync(dir, { recursive: true, force: true });
+}
 
 console.log('update-manifest.smoke.js: ok');
