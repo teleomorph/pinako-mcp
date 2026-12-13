@@ -654,6 +654,25 @@ const refused = async (c, code, { list = false } = {}) => {
   assert.equal(g.sw().auto, true, 'the choice saved since stands');
   assert.equal(g.sw().at, clock);
   assert.ok(g.calls.log.some((m) => m.includes('has been saved since: that one stands')));
+
+  // A switch file that has gone missing, or no longer says on or off, is
+  // nobody's choice: the unsaved "off" holds over it (never the default, "on"),
+  // and is written as soon as it can be.
+  const h = fresh({ autoDefault: true });
+  h.up.setAuto(true);
+  blockWrites(h.switchFile);
+  h.up.setAuto(false);
+  fs.unlinkSync(h.switchFile);
+  await h.up.tick();
+  assert.equal(srv.hits.dl, 0, 'the unsaved "off" holds when the switch file is gone'); h.untouched();
+  assert.equal(h.up.status().auto, true, 'Pinako is still shown what is saved: nothing, so the default');
+  fs.writeFileSync(h.switchFile, '{"auto":');
+  await h.up.tick();
+  assert.equal(srv.hits.dl, 0, 'and when it no longer says on or off'); h.untouched();
+  assert.ok(!h.calls.log.some((m) => m.includes('has been saved since')), 'neither was anybody\'s choice');
+  unblockWrites(h.switchFile);
+  assert.equal(h.up.retrySwitch(), true);
+  assert.equal(h.sw().auto, false, 'the "off" is saved once it can be');
 }
 
 // ── A short write is finished, never renamed in half done ──────────────────
@@ -704,6 +723,29 @@ const refused = async (c, code, { list = false } = {}) => {
   srv.list = listFor({ version: '1.3.9' });
   await refused(e, 'ROLLBACK', { list: true });
   unblockWrites(e.stateFile);
+
+  // And what the notes could not take goes in with the next thing they can
+  // take, so it outlives this process. Here the notes cannot be written while
+  // the list (1.4.0) is read, and can again by the time the build fails.
+  let g = null;
+  let blocked = true;
+  g = fresh({ fetchImpl: (...a) => {
+    if (blocked && String(a[0]).includes('/dl/')) { blocked = false; unblockWrites(g.stateFile); }
+    return fetch(...a);
+  } });
+  blockWrites(g.stateFile);
+  srv.list = listFor({ version: '1.4.0' });
+  srv.body = Buffer.from(NEW); srv.body[17] ^= 1;
+  assert.equal((await g.up.apply()).code, 'HASH_MISMATCH');
+  assert.equal(blocked, false);
+  assert.equal(g.state().lastError.version, '1.4.0', 'the failure is written down');
+  assert.equal(g.state().highestSeen, '1.4.0', 'and with it the newest version seen');
+  // A Bridge started afterwards remembers nothing itself: the notes hold it back.
+  srv.list = listFor({ version: '1.3.9' });
+  srv.body = NEW;
+  const later = g.make();
+  assert.equal((await later.apply()).code, 'ROLLBACK');
+  assert.equal(srv.hits.dl, 1, 'the replayed older build is not fetched');
 }
 
 // ── A check that ends late does not wipe what an install is doing ───────────

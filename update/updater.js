@@ -340,13 +340,20 @@ export function createUpdater(opts) {
    * Change the state file. False when nothing was written. An unreadable file
    * is never written over; one that is not a state file is replaced only by
    * something the person asked for (`person`). `fn` returning false means
-   * "nothing to change" (true, nothing written).
+   * "nothing to change" (true, nothing written). This is the one place the
+   * state file is written from, so the newest version seen goes in here.
    */
   function patchState(fn, { person = false } = {}) {
     const r = loadState();
     if (r.kind === 'unreadable' || (r.kind === 'garbage' && !person)) return false;
     const st = r.st;
     if (fn(st) === false) return true;
+    // Every write carries the newest version this process has seen. One the
+    // file could not take when it was seen (it could not be written then) goes
+    // in with whatever is written next, or it would be forgotten when this
+    // process ends, and a replayed older list would pass again.
+    const newest = newestOf(st.highestSeen, mem.highestSeen);
+    if (newest) st.highestSeen = newest;
     return writeStateFile(statePath, st);
   }
 
@@ -367,18 +374,21 @@ export function createUpdater(opts) {
    * what THIS process goes by for anything automatic: the saved choice, and
    * also "off" while an "off" set here could not be written yet.
    *
-   * The unsaved "off" gives way as soon as the switch file says something other
-   * than it said when the "off" was set: someone saved a choice since (another
+   * The unsaved "off" gives way only to a CHOICE saved since: the switch file
+   * says on or off, and not what it said when the "off" was set (another
    * browser's). That is judged by what the file says, never by the clock. A
-   * file that cannot be read tells nothing, and the "off" holds; if it could
-   * not be read when the "off" was set, the first clear look is the baseline.
+   * file that has gone missing, or no longer says on or off, is nobody's
+   * choice: the "off" holds (it must never be the default, "on", that comes
+   * back) and is written over it. A file that cannot be read tells nothing,
+   * and the "off" holds; if it could not be read when the "off" was set, the
+   * first clear look is the baseline.
    */
   function switchNow() {
     const sw = readSwitch();
     if (unsavedOff && sw.rev !== null) {
       if (unsavedOff.seen === null) unsavedOff.seen = sw.rev;
-      else if (sw.rev !== unsavedOff.seen) {
-        log(`[update] the "off" set here was never saved, and another choice (${sw.kind === 'ok' ? (sw.auto ? 'on' : 'off') : 'unreadable'}) has been saved since: that one stands.`);
+      else if (sw.kind === 'ok' && sw.rev !== unsavedOff.seen) {
+        log(`[update] the "off" set here was never saved, and another choice (${sw.auto ? 'on' : 'off'}) has been saved since: that one stands.`);
         unsavedOff = null;
       }
     }
