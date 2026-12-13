@@ -9,6 +9,7 @@ import http from 'node:http';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createUpdater, runSelfTest, stateNames, FAIL_NOTICE_AFTER } from '../update/updater.js';
+import { bridgeIsQuiet } from '../update/quiet.js';
 import { readTestTrust, trustLineOf, PRODUCTION_TRUST } from '../update/trust.js';
 import { signerMatches, checkWindowsSignature, readWindowsSignature } from '../update/authenticode.js';
 import { makeKeyPair, buildPayload, signPayload } from '../setup/update-release.js';
@@ -68,7 +69,12 @@ const trust = readTestTrust({
   assetPrefix: `${base}/dl/`,
 });
 const STATE = stateNames(trust).state;
+const SWITCH = stateNames(trust).switch;
 const LOCK = stateNames(trust).lock;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A file that can be read but not written: a folder where its temp file goes.
+const blockWrites = (file) => fs.mkdirSync(`${file}.${process.pid}.tmp`, { recursive: true });
+const unblockWrites = (file) => fs.rmdirSync(`${file}.${process.pid}.tmp`);
 const listFor = (over = {}, signer = key) => signPayload({
   ...buildPayload({
     product: 'pinako-ai-bridge', line: 1, version: '1.3.9', published: '2026-12-12T00:00:00.000Z',
@@ -98,9 +104,12 @@ function fresh(over = {}) {
     assert.deepEqual(names(), ['svc.exe'], 'no download left behind');
   };
   const stateFile = path.join(dir, 'state', STATE);
+  const switchFile = path.join(dir, 'state', SWITCH);
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
   const state = () => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (_) { return {}; } };
-  const setState = (fn) => { const s = state(); fn(s); fs.mkdirSync(path.dirname(stateFile), { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify(s)); };
-  return { dir, target, calls, make, up: make(), names, untouched, state, setState, stateFile };
+  const setState = (fn) => { const s = state(); fn(s); fs.writeFileSync(stateFile, JSON.stringify(s)); };
+  const sw = () => { try { return JSON.parse(fs.readFileSync(switchFile, 'utf8')); } catch (_) { return null; } };
+  return { dir, target, calls, make, up: make(), names, untouched, state, setState, stateFile, switchFile, sw };
 }
 // The person asked ("Update now") and it was refused: said at once, program untouched.
 // `list`: the release list itself was refused, so no build was tried, and that
@@ -154,8 +163,10 @@ const refused = async (c, code, { list = false } = {}) => {
   assert.equal(c.calls.selfTest[0].version, '1.3.9');
   assert.match(path.basename(c.calls.selfTest[0].file), /^svc\.exe\.new-\d+$/);
   assert.deepEqual(c.calls.selfTest[0].bytes, NEW);
-  assert.deepEqual(c.up.status(), { can: true, auto: false, state: 'installed', version: '1.3.9' });
+  // The person asked for it ("Update now"), so Pinako follows it to the end.
+  assert.deepEqual(c.up.status(), { can: true, auto: false, state: 'installed', version: '1.3.9', manual: true });
   assert.deepEqual(c.up.restartPending(), { version: '1.3.9' });
+  assert.equal(c.state().installed.manual, true);
   assert.equal(c.state().installed.version, '1.3.9');
   assert.equal(c.state().installed.from, '1.3.7');
   assert.equal(c.state().installed.path, c.target);
@@ -177,21 +188,28 @@ const refused = async (c, code, { list = false } = {}) => {
   // process may still be waiting on it.
   await new Promise((r2) => setTimeout(r2, 5));
   fs.writeFileSync(c.target, OLD);                       // the older build is back
+  c.setState((s) => { delete s.available; });           // as the install left it
   const later = c.make({ startedAt: Date.now(), autoDefault: true });
   assert.equal(later.restartPending(), null);
   assert.equal(c.state().installed.version, '1.3.9', 'the record is left for the others');
   assert.equal(c.state().skipAuto.version, '1.3.9');
+  assert.equal(c.state().lastCheckAt, undefined, 'the next look fetches the list again, so the version can be offered');
   assert.notEqual(later.status().state, 'installed');
   assert.ok(c.calls.log.some((m) => m.includes('taken back from 1.3.9')));
   const before = srv.hits.dl;
+  const lists = srv.hits.list;
   await later.tick(); await later.tick();
+  assert.equal(srv.hits.list, lists + 1);
   assert.equal(srv.hits.dl, before, 'the version this computer was taken back from is not installed again by itself');
-  assert.equal(later.status().state, 'available');
+  // ...so, with the switch on, Pinako offers it as "ready" (owner 2026-12-12).
+  assert.deepEqual(later.status(), { can: true, auto: true, state: 'available', version: '1.3.9', manual: true });
   // A newer version is taken as usual...
   srv.list = listFor({ version: '1.3.10' });
   c.setState((s) => { delete s.lastCheckAt; });
   assert.equal((await later.tick()).version, '1.3.10');
   assert.equal(c.state().skipAuto, undefined);
+  assert.equal(c.state().installed.manual, false, 'an automatic install is not followed in the strip');
+  assert.equal(later.status().manual, undefined);
   // ...and so is the same version when the person asks for it.
   {
     const d = fresh();
@@ -212,6 +230,17 @@ const refused = async (c, code, { list = false } = {}) => {
     assert.equal(d.up.restartPending(), null);
     d.setState((s) => { s.installed.path = d.target; });
     assert.deepEqual(d.up.restartPending(), { version: '1.3.9' });
+  }
+  // The clock stepped back after this process started (a laptop waking, a time
+  // sync), then it installed a build: its own install is not "taken back".
+  {
+    const d = fresh();
+    const started = Date.now();
+    const self = d.make({ startedAt: started, now: () => started - 3600_000 });
+    assert.equal((await self.apply()).installed, true);
+    assert.deepEqual(self.restartPending(), { version: '1.3.9' }, 'it ends for its own install');
+    assert.equal(d.state().skipAuto, undefined, 'and does not hold that version back');
+    assert.equal(self.status().state, 'installed');
   }
   // The new build cleans up after the old one.
   c.make({ currentVersion: '1.3.10' }).cleanOldCopies();
@@ -334,7 +363,10 @@ const refused = async (c, code, { list = false } = {}) => {
   c.up.setAuto(true);
   assert.equal(c.up.status().auto, true);
   assert.equal(c.make().status().auto, true, 'the choice is the computer\'s, not one process\'s');
+  assert.equal(c.sw().auto, true, 'kept in a file of its own');
+  assert.ok(Number.isFinite(c.sw().at));
   const r = await c.up.tick();
+  assert.equal(c.state().auto, undefined, 'the shared notes never carry the switch');
   assert.equal(r.installed, true);
   assert.deepEqual(fs.readFileSync(c.target), NEW);
   // A release that fails is not downloaded again on every tick.
@@ -482,47 +514,188 @@ const refused = async (c, code, { list = false } = {}) => {
 }
 
 // ── The state file that cannot be read ──────────────────────────────────────
-// It may hold the person's "off". Only "there is no file" is an empty state.
+// It may hold the newest version this computer has seen. Only "there is no
+// file" is an empty state.
 {
   // Not a state file (damaged): nothing installs by itself, and it is left alone.
   const c = fresh({ autoDefault: true });
-  fs.mkdirSync(path.dirname(c.stateFile), { recursive: true });
-  fs.writeFileSync(c.stateFile, '{"auto":fal');
-  assert.equal(c.up.status().auto, false, 'unknown is not "on"');
+  fs.writeFileSync(c.stateFile, '{"highestSeen":"1.');
   const r = await c.up.tick();
   assert.equal(r.code, 'STATE_UNREADABLE');
   assert.deepEqual(srv.hits, { list: 0, dl: 0 });
-  assert.equal(fs.readFileSync(c.stateFile, 'utf8'), '{"auto":fal', 'not written over');
+  assert.equal(fs.readFileSync(c.stateFile, 'utf8'), '{"highestSeen":"1.', 'not written over');
   assert.equal(c.calls.log.filter((m) => m.includes('cannot be used')).length, 1, 'said once, not on every look');
   c.untouched();
-  // The person's own word replaces it.
-  c.up.setAuto(true);
-  assert.deepEqual(c.state(), { auto: true });
-  assert.equal((await c.up.tick()).installed, true);
+  // The person's own "Update now" goes on past it (what it held is lost either
+  // way), and replaces it.
+  assert.equal((await c.up.apply()).installed, true);
+  assert.equal(c.state().installed.version, '1.3.9');
 
-  // There but unreadable (here: a folder where the file should be).
+  // There but unreadable (here: a folder where the file should be). Not even
+  // "Update now" goes on: the newest version seen may be in there, and an empty
+  // one would let a replayed older list through. The person is told why.
   const d = fresh({ autoDefault: true });
   fs.mkdirSync(d.stateFile, { recursive: true });
   assert.equal((await d.up.tick()).code, 'STATE_UNREADABLE');
-  assert.equal(srv.hits.dl, 0); d.untouched();
+  const r2 = await d.up.apply();
+  assert.equal(r2.code, 'STATE_UNREADABLE');
+  assert.deepEqual(d.up.status(), { can: true, auto: true, state: 'failed', version: '', code: 'STATE_UNREADABLE' });
+  assert.deepEqual(srv.hits, { list: 0, dl: 0 }); d.untouched();
   assert.equal(fs.statSync(d.stateFile).isDirectory(), true, 'left as it is');
-  // The switch cannot be written yet: this process keeps to it, and writes it when it can.
-  d.up.setAuto(false);
-  assert.equal(d.up.status().auto, false);
   fs.rmdirSync(d.stateFile);
-  await d.up.tick();
-  assert.equal(d.state().auto, false);
+}
+
+// ── Never backwards, when another Bridge process saw a newer list meanwhile ──
+{
+  // While this process fetched the list, another one was shown 1.4.0 and wrote
+  // it down. The 1.3.9 just fetched is now a step back: refused, not installed.
+  let c = null;
+  c = fresh({ fetchImpl: async (...a) => {
+    const res = await fetch(...a);
+    if (String(a[0]).endsWith('/list.json')) c.setState((s) => { s.highestSeen = '1.4.0'; });
+    return res;
+  } });
+  await refused(c, 'ROLLBACK', { list: true });
+  assert.equal(srv.hits.dl, 0);
+  assert.equal(c.state().highestSeen, '1.4.0', 'the newer one stays the newest seen');
+  assert.equal(c.state().available, undefined);
+}
+
+// ── The switch lives in a file of its own ───────────────────────────────────
+{
+  // A damaged notes file, replaced by "Update now", does not bring automatic
+  // updates back: the switch was never in it.
+  const c = fresh({ autoDefault: true });
+  c.up.setAuto(false);
+  fs.writeFileSync(c.stateFile, 'not json');
+  assert.equal((await c.up.apply()).installed, true);
+  assert.equal(c.up.status().auto, false);
+  assert.equal(c.make().status().auto, false, 'every Bridge process still reads "off"');
+  // Nor does any other process's write of the notes (a check, a failure).
+  const other = c.make();
+  c.setState((s) => { delete s.lastCheckAt; });
+  await other.check();
+  assert.equal(c.make().status().auto, false);
+
+  // A switch file that does not say a plain true or false is "off" for anything automatic.
+  const d = fresh({ autoDefault: true });
+  fs.writeFileSync(d.switchFile, '{"auto":"false"}');
+  assert.equal(d.up.status().auto, false, '"false" in quotes is not "on"');
+  await d.up.tick(); await d.up.tick();
   assert.equal(srv.hits.dl, 0); d.untouched();
-  // "Update now" still works when the notes are unreadable, and this process knows what it installed.
-  const e = fresh();
-  fs.mkdirSync(e.stateFile, { recursive: true });
-  assert.equal((await e.up.apply()).installed, true);
-  assert.deepEqual(fs.readFileSync(e.target), NEW);
-  assert.deepEqual(e.up.restartPending(), { version: '1.3.9' });
-  const dl = srv.hits.dl;
-  assert.equal((await e.up.apply()).already, true);
-  assert.equal(srv.hits.dl, dl, 'not downloaded a second time');
-  fs.rmdirSync(e.stateFile);
+  assert.equal(d.up.status().state, 'available');
+  assert.equal(d.calls.log.filter((m) => m.includes(SWITCH) && m.includes('cannot be used')).length, 1, 'said once');
+  // The person's own word replaces it.
+  d.up.setAuto(true);
+  assert.equal(d.sw().auto, true);
+  assert.equal((await d.up.tick()).installed, true);
+
+  // It cannot be written just now: an "off" holds in this process at once, but
+  // Pinako is shown what is saved, and it is written on a later try.
+  let clock = Date.now();
+  const e = fresh({ autoDefault: true, now: () => clock });
+  blockWrites(e.switchFile);
+  e.up.setAuto(false);
+  assert.equal(e.sw(), null, 'not saved');
+  assert.equal(e.up.status().auto, true, 'Pinako is not told "off" as if it were saved');
+  assert.ok(e.calls.log.some((m) => m.includes('could not be saved')));
+  await e.up.tick();
+  assert.equal(srv.hits.dl, 0, 'but nothing installs by itself in this process'); e.untouched();
+  assert.equal(e.up.retrySwitch(), false, 'still blocked');
+  unblockWrites(e.switchFile);
+  assert.equal(e.up.retrySwitch(), true);
+  assert.equal(e.sw().auto, false);
+  assert.equal(e.up.status().auto, false);
+  assert.equal(e.make().status().auto, false);
+
+  // An unsaved "on" turns nothing on until it is saved.
+  const f = fresh({ now: () => clock });
+  f.up.setAuto(false);
+  blockWrites(f.switchFile);
+  clock += 1000;
+  f.up.setAuto(true);
+  await f.up.tick();
+  assert.equal(srv.hits.dl, 0); f.untouched();
+  assert.equal(f.up.status().auto, false);
+
+  // Another browser saves a NEWER choice meanwhile: the unsaved one gives way,
+  // and is never written over it.
+  unblockWrites(f.switchFile);
+  clock += 1000;
+  const g = f.make();          // the other browser's Bridge
+  g.setAuto(false);
+  assert.equal(f.up.retrySwitch(), true);
+  assert.equal(f.sw().auto, false, 'the newer saved "off" stands');
+  assert.equal(f.sw().at, clock);
+  assert.ok(f.calls.log.some((m) => m.includes('has been saved since: that one stands')));
+  await f.up.tick();
+  assert.equal(srv.hits.dl, 0); f.untouched();
+  // (An unsaved choice that IS newer is written: the "off" case above.)
+}
+
+// ── What this process knows, when the shared notes cannot keep it ───────────
+{
+  // A failure seen here is not the news once another process found a newer version.
+  const c = fresh();
+  srv.body = Buffer.from(NEW); srv.body[11] ^= 1;
+  await refused(c, 'HASH_MISMATCH');
+  srv.list = listFor({ version: '1.3.10' });
+  srv.body = NEW;
+  await c.make().check({ force: true });
+  assert.deepEqual(c.up.status(), { can: true, auto: false, state: 'available', version: '1.3.10' });
+
+  // Notes that can be read but not written: a failing build is not fetched
+  // again on every hourly tick, nor the list.
+  const d = fresh({ autoDefault: true });
+  blockWrites(d.stateFile);
+  srv.body = Buffer.from(NEW); srv.body[13] ^= 1;
+  assert.equal((await d.up.tick()).code, 'HASH_MISMATCH');
+  assert.deepEqual(srv.hits, { list: 2, dl: 1 });
+  assert.deepEqual(d.state(), {}, 'nothing could be written');
+  await d.up.tick(); await d.up.tick();
+  assert.deepEqual(srv.hits, { list: 2, dl: 1 }, 'held back by what this process remembers');
+  d.untouched();
+  unblockWrites(d.stateFile);
+}
+
+// ── A check that ends late does not wipe what an install is doing ───────────
+{
+  let slowFirst = true;
+  const c = fresh({ timings: { downloadIdleMs: 400 }, fetchImpl: async (...a) => {
+    if (slowFirst && String(a[0]).endsWith('/list.json')) { slowFirst = false; await sleep(250); }
+    return fetch(...a);
+  } });
+  srv.slow = true;               // the download starts and then hangs
+  const looking = c.up.check();
+  await sleep(20);
+  assert.equal(c.up.isBusy(), false);
+  const installing = c.up.apply();
+  for (let i = 0; i < 100 && c.up.status().state !== 'downloading'; i++) await sleep(10);
+  assert.equal(c.up.isBusy(), true, 'busy while it downloads: the host must not end the process now');
+  await looking;
+  assert.equal(c.up.status().state, 'downloading', 'the late check left the download\'s phase alone');
+  assert.equal((await installing).code, 'DOWNLOAD_TIMEOUT');
+  assert.equal(c.up.isBusy(), false);
+  c.untouched();
+}
+
+// ── The quiet moment (update/quiet.js, and what host.js hands it) ───────────
+{
+  const q = (o) => bridgeIsQuiet({ now: 100_000, lastActivityAt: 0, quietMs: 60_000, ...o });
+  assert.equal(q({}), true);
+  assert.equal(q({ lastActivityAt: 50_000 }), false, 'asked something less than a minute ago');
+  assert.equal(q({ updaterBusy: true }), false, 'its own download or check is under way');
+  assert.equal(q({ pendingEdits: 1 }), false);
+  assert.equal(q({ httpInFlight: 1 }), false);
+  assert.equal(q({ extPendingWork: true }), false);
+  assert.equal(q({ relayExpiries: [90_000, 100_001] }), false, 'a relayed request not answered yet');
+  assert.equal(q({ relayExpiries: new Map([['a', 90_000]]).values() }), true, 'one whose wait is over does not count');
+  // host.js hands it the real facts, the relayed requests and the updater's busy included.
+  const host = fs.readFileSync(new URL('../host.js', import.meta.url), 'utf8');
+  const body = host.slice(host.indexOf('function _bridgeIsQuiet()'), host.indexOf('let _selfUpdateLeaving'));
+  for (const fact of ['_updater.isBusy()', 'pendingEdits.size', '_httpInFlight', '_extHasPendingWork()', 'relayedHere.values()', '_lastBridgeActivityAt', 'UPDATE_TIMING.quietMs']) {
+    assert.ok(body.includes(fact), `_bridgeIsQuiet hands over ${fact}`);
+  }
 }
 
 // ── The switch, flipped off while an automatic update is under way ──────────
@@ -602,27 +775,45 @@ const refused = async (c, code, { list = false } = {}) => {
 {
   // Between the two renames: no program at the path, the working one under its
   // ".old-" name. Cleaning up must not delete the only program there is...
-  const c = fresh();
+  let clock = Date.now();
+  const c = fresh({ now: () => clock });
   const aside1 = `${c.target}.old-1000`, aside2 = `${c.target}.old-2000`;
   fs.writeFileSync(aside1, 'an older one');
   fs.renameSync(c.target, aside2);
   c.up.cleanOldCopies();
   assert.deepEqual(c.names(), ['svc.exe.old-1000', 'svc.exe.old-2000']);
+  // ...and not at the first look: an installer's own swap leaves the path empty
+  // for a moment too, and putting the old program back then would undo it.
+  assert.equal(c.up.recover(), false);
+  clock += 10_000;
+  assert.equal(c.up.recover(), false, 'empty for 10 seconds: still maybe an installer');
+  assert.equal(fs.existsSync(c.target), false);
   // ...and not while someone is in the middle of a swap (a live lock).
-  fs.mkdirSync(path.dirname(c.stateFile), { recursive: true });
+  clock += 6_000;
   const lock = path.join(path.dirname(c.stateFile), LOCK);
   fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now() }));
   assert.equal(c.up.recover(), false);
   assert.equal(fs.existsSync(c.target), false);
   fs.unlinkSync(lock);
-  // The newest copy is put back.
+  // Empty for over 15 seconds, nobody swapping: the newest copy is put back.
   assert.equal(c.up.recover(), true);
   assert.deepEqual(fs.readFileSync(c.target), OLD);
   assert.deepEqual(c.names(), ['svc.exe', 'svc.exe.old-1000']);
   assert.equal(fs.existsSync(lock), false);
   assert.equal(c.up.recover(), false, 'nothing to do when the program is there');
-  // A tick does it too, before anything else.
+  // An installer: empty at one look, its new program there at the next. Nothing
+  // is put back, and the next gap starts the count again.
   fs.renameSync(c.target, aside2);
+  assert.equal(c.up.recover(), false);
+  fs.writeFileSync(c.target, NEW);
+  clock += 20_000;
+  assert.equal(c.up.recover(), false);
+  fs.unlinkSync(c.target);
+  clock += 20_000;
+  assert.equal(c.up.recover(), false, 'a new gap: the first look again');
+  assert.equal(fs.existsSync(c.target), false);
+  // A tick does it too, before anything else.
+  clock += 20_000;
   await c.up.tick();
   assert.deepEqual(fs.readFileSync(c.target), OLD);
 
@@ -637,9 +828,9 @@ const refused = async (c, code, { list = false } = {}) => {
 
 // ── The notes are kept per release line and per kind of build ───────────────
 {
-  assert.deepEqual(stateNames(PRODUCTION_TRUST), { state: 'bridge-update-1.json', lock: 'bridge-update-1.lock' });
-  assert.deepEqual(stateNames({ ...PRODUCTION_TRUST, line: 2 }), { state: 'bridge-update-2.json', lock: 'bridge-update-2.lock' });
-  assert.deepEqual(stateNames(trust), { state: 'bridge-update-test-1.json', lock: 'bridge-update-test-1.lock' });
+  assert.deepEqual(stateNames(PRODUCTION_TRUST), { state: 'bridge-update-1.json', switch: 'bridge-update-1.switch.json', lock: 'bridge-update-1.lock' });
+  assert.deepEqual(stateNames({ ...PRODUCTION_TRUST, line: 2 }), { state: 'bridge-update-2.json', switch: 'bridge-update-2.switch.json', lock: 'bridge-update-2.lock' });
+  assert.deepEqual(stateNames(trust), { state: 'bridge-update-test-1.json', switch: 'bridge-update-test-1.switch.json', lock: 'bridge-update-test-1.lock' });
   // A test build that has seen 1.9.0 leaves a released Bridge in the same
   // folder free to take 1.3.9.
   const c = fresh();

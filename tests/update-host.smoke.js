@@ -46,6 +46,7 @@ const sha = (b) => createHash('sha256').update(b).digest('hex');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // A run from source under a test trust file keeps its notes under the test name.
 const STATE_FILE = stateNames({ test: true, line: MAJOR }).state;
+const SWITCH_FILE = stateNames({ test: true, line: MAJOR }).switch;
 
 let passed = 0, failed = 0;
 function check(label, ok, detail) {
@@ -84,7 +85,7 @@ function startBridge(name, { trust = true, dataDir, auto = false, port: usePort 
   fs.mkdirSync(dir, { recursive: true });
   if (trust && !dataDir && auto !== null) {
     fs.mkdirSync(path.join(dir, 'Pinako'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'Pinako', STATE_FILE), JSON.stringify({ auto }));
+    fs.writeFileSync(path.join(dir, 'Pinako', SWITCH_FILE), JSON.stringify({ auto, at: Date.now() }));
   }
   const target = path.join(dir, 'svc');
   if (!fs.existsSync(target)) fs.writeFileSync(target, OLD);
@@ -145,6 +146,7 @@ function startBridge(name, { trust = true, dataDir, auto = false, port: usePort 
   b.stop = async () => { if (b.exit === null) { try { child.kill(); } catch (_) {} } for (let i = 0; i < 50 && b.exit === null; i++) await sleep(40); };
   b.log = () => { try { return fs.readFileSync(path.join(dir, 'Pinako', 'pinako-mcp.log'), 'utf8'); } catch (_) { return ''; } };
   b.state = () => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'Pinako', STATE_FILE), 'utf8')); } catch (_) { return {}; } };
+  b.sw = () => { try { return JSON.parse(fs.readFileSync(path.join(dir, 'Pinako', SWITCH_FILE), 'utf8')); } catch (_) { return {}; } };
   return b;
 }
 
@@ -201,9 +203,11 @@ try {
   // Switched to automatic, it still does not fetch that version by itself...
   const dlBefore = srv.dl;
   a2.send({ type: 'bridgeUpdateAuto', on: true });
-  await a2.waitFor((m) => m.type === 'bridgeUpdate' && m.auto === true);
+  const offered = await a2.waitFor((m) => m.type === 'bridgeUpdate' && m.auto === true);
   await sleep(1500);
   check('and does not install it again by itself', srv.dl === dlBefore && a2.exit === null, { dl: srv.dl, dlBefore });
+  check('so Pinako is told the person\'s press decides it (it then offers "Update now")',
+    !!offered && offered.state === 'available' && offered.version === NEWER && offered.manual === true, offered);
   await a2.stop();
 
   // ── 3b. One request still being answered ──────────────────────────────────
@@ -292,7 +296,7 @@ try {
   check('it installs by itself, asked by nobody', !!auto && auto.version === NEWER && srv.dl === before + 1 && fs.readFileSync(u.target).equals(NEW), auto);
   u.send({ type: 'bridgeUpdateAuto', on: false });
   const off = await u.waitFor((m) => m.type === 'bridgeUpdate' && m.auto === false);
-  check('switched off: kept for this computer, and Pinako is told', !!off && u.state().auto === false, { off, state: u.state() });
+  check('switched off: kept for this computer, in its own file, and Pinako is told', !!off && u.sw().auto === false && u.state().auto === undefined, { off, sw: u.sw(), state: u.state() });
   await u.stop();
 
   console.log('\nSwitched back on');
@@ -302,7 +306,7 @@ try {
   w.send({ type: 'bridgeUpdateAuto', on: true });
   const on = await w.update('installed');
   check('it installs without being asked again', !!on && on.version === NEWER && srv.dl === wBefore + 1 && fs.readFileSync(w.target).equals(NEW), on);
-  check('the choice is kept for this computer', w.state().auto === true, w.state());
+  check('the choice is kept for this computer', w.sw().auto === true, w.sw());
   await w.stop();
 
   // ── 6. No keys: off ───────────────────────────────────────────────────────

@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 import pkg from './package.json' with { type: 'json' };
 import { PINAKO_ICONS } from './icons.js';
 import { createUpdater } from './update/updater.js';
+import { bridgeIsQuiet } from './update/quiet.js';
 import { PRODUCTION_TRUST, readTestTrust, trustLineOf, platformKey as updatePlatformKey } from './update/trust.js';
 
 // ─── Debug log file ───────────────────────────────────────────────────────────
@@ -6864,9 +6865,12 @@ async function tryBindOrForward(initialAttempt) {
 // under a test trust file replaces the temp file that file names).
 //
 // WHAT PINAKO HEARS. `bridgeUpdate`, on every getTree and whenever it changes:
-//   { can, auto, state, version, progress, code }
+//   { can, auto, state, version, progress, code, manual }
 //   state: none | available | downloading | verifying | installed | failed,
 //          and 'restarting' once, just before this process ends for the new one.
+//   manual: the person's own press decides this one (a version this computer
+//          was taken back from, or a try they asked for): Pinako shows it as it
+//          would with the switch off. See status() in update/updater.js.
 // WHAT PINAKO MAY ASK (handleNmMessage): bridgeUpdateApply (install it now),
 // bridgeUpdateAuto { on } (the person's switch). Both arrive only on the native
 // port, from the Pinako extension itself.
@@ -6925,12 +6929,21 @@ function _onBridgeUpdateMessage(msg) {
   _updater.apply().then(_sendBridgeUpdate, _sendBridgeUpdate);
 }
 
+// The rule is update/quiet.js; these are the facts it needs.
 function _bridgeIsQuiet() {
-  if (pendingEdits.size > 0 || _httpInFlight > 0 || _extHasPendingWork()) return false;
-  const t = Date.now();
-  // A relayed request this forwarder's extension has not answered yet.
-  for (const expiresAt of relayedHere.values()) if (expiresAt > t) return false;
-  return t - _lastBridgeActivityAt >= UPDATE_TIMING.quietMs;
+  let updaterBusy = false;
+  try { updaterBusy = !!(_updater && _updater.isBusy()); } catch (_) {}
+  return bridgeIsQuiet({
+    updaterBusy,
+    pendingEdits: pendingEdits.size,
+    httpInFlight: _httpInFlight,
+    extPendingWork: _extHasPendingWork(),
+    // Requests the leader relayed to this forwarder's extension, not answered yet.
+    relayExpiries: relayedHere.values(),
+    lastActivityAt: _lastBridgeActivityAt,
+    now: Date.now(),
+    quietMs: UPDATE_TIMING.quietMs,
+  });
 }
 
 let _selfUpdateLeaving = false;
@@ -6938,6 +6951,8 @@ function _selfUpdatePoll() {
   if (!_updater) return;
   // An update cut off half way can leave no program at the path: put it back.
   try { _updater.recover(); } catch (_) {}
+  // The person's switch, if it could not be saved when they set it.
+  try { _updater.retrySwitch(); } catch (_) {}
   _sendBridgeUpdate();
   if (_stdinEnded || _selfUpdateLeaving) return;   // already on its way out
   let pending = null;

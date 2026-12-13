@@ -34,7 +34,8 @@
  *
  * Several Bridge processes can be alive at once (one per browser). They share
  * one small state file and one lock in the Pinako folder, so the list is
- * fetched once per period and one process downloads at a time.
+ * fetched once per period and one process downloads at a time. The person's
+ * on/off switch has a small file of its own, written only when they flip it.
  */
 
 import fs from 'node:fs';
@@ -55,6 +56,10 @@ export const DEFAULT_TIMINGS = Object.freeze({
   downloadTotalMs: 30 * 60_000,
   selfTestMs: 90_000,             // a virus scanner can hold a fresh program for a while
   lockStaleMs: 45 * 60_000,
+  // An installer swapping the program leaves its path empty for a moment (up
+  // to a few seconds while a scanner holds the new file). Only a path empty for
+  // this long, seen twice, is an update that was cut off.
+  recoverAfterMs: 15_000,
 });
 
 // 6 hours, a day, three days: a release that keeps failing on one computer is
@@ -72,14 +77,19 @@ const MAX_REDIRECTS = 5;
 const USER_AGENT = 'pinako-ai-bridge-updater';
 
 /**
- * The state file and the lock, named by release line and by kind of build, so
- * a test build's or another line's notes can never make this Bridge refuse a
- * real list (its "newest version seen" would be theirs).
+ * The state file, the person's switch and the lock, named by release line and
+ * by kind of build, so a test build's or another line's notes can never make
+ * this Bridge refuse a real list (its "newest version seen" would be theirs).
+ *
+ * The switch has a file of its own, written only when the person flips it:
+ * the state file is rewritten whole by every Bridge process for its own
+ * reasons (a check, a failure, an install), and none of those may ever carry
+ * an old or empty switch back over the person's choice.
  */
 export function stateNames(trust) {
   const line = Number.isInteger(trust && trust.line) ? trust.line : 0;
   const tag = `${trust && trust.test === true ? 'test-' : ''}${line}`;
-  return { state: `bridge-update-${tag}.json`, lock: `bridge-update-${tag}.lock` };
+  return { state: `bridge-update-${tag}.json`, switch: `bridge-update-${tag}.switch.json`, lock: `bridge-update-${tag}.lock` };
 }
 
 class Refusal extends Error {
@@ -113,44 +123,75 @@ function failureText(e) {
   return (why && !msg.includes(String(why))) ? `${msg} (${why})` : msg;
 }
 
-// ── The shared state file ────────────────────────────────────────────────────
+// ── The files in the Pinako folder ───────────────────────────────────────────
+// A backup or a scanner can hold a file for a moment: reads and the final
+// rename are tried three times. { missing } | { text } | { error }.
+function readText(file) {
+  for (let i = 0; ; i++) {
+    try { return { text: fs.readFileSync(file, 'utf8') }; } catch (e) {
+      if (e && e.code === 'ENOENT') return { missing: true };
+      if (i >= 2) return { error: (e && e.code) || 'it could not be read' };
+      sleepSync(25);
+    }
+  }
+}
+
+// A new file beside it, flushed to disk, then renamed over it: a power cut
+// leaves the old file or the new one, never an empty one.
+function writeFileWhole(file, text) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const fd = fs.openSync(tmp, 'w');
+    try { fs.writeSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } catch (_) {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+    return false;
+  }
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(tmp, file); return true; } catch (_) {
+      if (i >= 2) { try { fs.unlinkSync(tmp); } catch (_) {} return false; }
+      sleepSync(25);
+    }
+  }
+}
+
+// The shared state file:
 // { lastCheckAt, lastTryAt, highestSeen, available: { version, published },
-//   auto, installed: { version, at, from, path },
+//   installed: { version, at, from, path, manual },
 //   lastError: { code, at, version, count, manual }, skipAuto: { version, at } }
 // It lives in the person's own folder and is trusted no further than "what this
 // computer last saw": it never decides what is downloaded or run.
 //
 // ONLY "there is no file" is an empty state. A file that is there and cannot be
-// read, or is not a state file, is UNKNOWN: it may hold the person's "off"
-// switch, so nothing installs by itself and it is not written over.
+// read, or is not a state file, is UNKNOWN: it may hold the newest version this
+// computer has seen, so nothing installs by itself and it is not written over.
 function readStateFile(file) {
-  let text = null;
-  for (let i = 0; ; i++) {
-    try { text = fs.readFileSync(file, 'utf8'); break; } catch (e) {
-      if (e && e.code === 'ENOENT') return { kind: 'missing', state: {} };
-      // A backup or a scanner can hold a file for a moment.
-      if (i >= 2) return { kind: 'unreadable', state: {}, why: (e && e.code) || 'it could not be read' };
-      sleepSync(25);
-    }
-  }
+  const r = readText(file);
+  if (r.missing) return { kind: 'missing', state: {} };
+  if (r.error) return { kind: 'unreadable', state: {}, why: r.error };
   try {
-    const o = JSON.parse(text);
+    const o = JSON.parse(r.text);
     if (isObj(o)) return { kind: 'ok', state: o };
   } catch (_) {}
   return { kind: 'garbage', state: {}, why: 'it is not a state file' };
 }
 
-function writeStateFile(file, state) {
-  const tmp = `${file}.${process.pid}.tmp`;
+const writeStateFile = (file, state) => writeFileWhole(file, JSON.stringify(state));
+
+// The person's switch: { auto: true|false, at }. No file = nobody chose (the
+// default). A file that is there but cannot be read, or does not hold a plain
+// true or false, is UNKNOWN, and unknown is "off" for anything that would
+// install by itself.
+function readSwitchFile(file) {
+  const r = readText(file);
+  if (r.missing) return { kind: 'missing' };
+  if (r.error) return { kind: 'unknown', why: r.error };
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(state), 'utf8');
-    fs.renameSync(tmp, file);
-    return true;
-  } catch (_) {
-    try { fs.unlinkSync(tmp); } catch (_) {}
-    return false;
-  }
+    const o = JSON.parse(r.text);
+    if (isObj(o) && typeof o.auto === 'boolean') return { kind: 'ok', auto: o.auto, at: Number.isFinite(o.at) ? o.at : 0 };
+  } catch (_) {}
+  return { kind: 'unknown', why: 'it does not say on or off' };
 }
 
 const pidAlive = (pid) => {
@@ -224,9 +265,10 @@ export function createUpdater(opts) {
   const startedAt = Number.isFinite(opts.startedAt) ? opts.startedAt : Date.now() - process.uptime() * 1000;
   const names = stateNames(trust);
   const statePath = path.join(stateDir, names.state);
+  const switchPath = path.join(stateDir, names.switch);
   const lockPath = path.join(stateDir, names.lock);
 
-  // What THIS process is doing. Everything else is read from the state file.
+  // What THIS process is doing. Everything else is read from the files.
   let phase = 'idle';            // idle | checking | downloading | verifying | failed
   let phaseVersion = '';
   let progress = 0;
@@ -235,10 +277,16 @@ export function createUpdater(opts) {
   let busy = false;
   let manualNow = false;         // the try in flight is one the person asked for
   let stopAuto = null;           // ends an automatic download when the switch goes off
-  let pendingAuto = null;        // the person's switch, when it could not be written yet
+  let unsavedSwitch = null;      // { on, at }: the person's switch, when it could not be written yet
   let installedHere = null;      // this process's own install, in case the state file could not take it
-  let memFail = { version: '', count: 0 };
+  // What this process last learned, kept also when the state file could not
+  // take it (a read-only file must not mean a fresh fetch, or a fresh 90 MB
+  // download of a failing build, on every tick).
+  let memFail = { version: '', count: 0, at: NaN };
+  const mem = { checkAt: NaN, tryAt: NaN, available: null };
   let stateTrouble = '';
+  let switchTrouble = '';
+  let missingSince = null;       // when this process first found no program at the path
   let rolledBackSeen = '';       // a version this computer was taken back from (see restartPending)
   let rolledBackSaved = '';
 
@@ -266,30 +314,75 @@ export function createUpdater(opts) {
   /**
    * Change the state file. False when nothing was written. An unreadable file
    * is never written over; one that is not a state file is replaced only by
-   * something the person asked for (`person`).
+   * something the person asked for (`person`). `fn` returning false means
+   * "nothing to change" (true, nothing written).
    */
   function patchState(fn, { person = false } = {}) {
     const r = loadState();
     if (r.kind === 'unreadable' || (r.kind === 'garbage' && !person)) return false;
     const st = r.st;
-    if (pendingAuto !== null) st.auto = pendingAuto;
-    fn(st);
-    if (!writeStateFile(statePath, st)) return false;
-    pendingAuto = null;
+    if (fn(st) === false) return true;
+    return writeStateFile(statePath, st);
+  }
+
+  // ── The person's switch ────────────────────────────────────────────────────
+  function readSwitch() {
+    const sw = readSwitchFile(switchPath);
+    if (sw.kind !== 'unknown') switchTrouble = '';
+    else if (switchTrouble !== sw.why) {
+      switchTrouble = sw.why;
+      log(`[update] ${names.switch} cannot be used (${sw.why}). Until the switch is set again, nothing installs by itself.`);
+    }
+    return sw;
+  }
+
+  /**
+   * { saved, effective }. `saved` is what is kept for this computer (what
+   * Pinako is shown, and what every Bridge process goes by). `effective` is
+   * what THIS process goes by for anything automatic: the saved choice, and
+   * also "off" while a switch set here could not be written yet. An unsaved
+   * "on" turns nothing on until it is saved; an unsaved "off" holds at once.
+   * An unsaved choice gives way to a newer one saved since (another browser's).
+   */
+  function switchNow() {
+    const sw = readSwitch();
+    if (unsavedSwitch && sw.kind === 'ok' && sw.at > unsavedSwitch.at) {
+      log(`[update] the switch set here (${unsavedSwitch.on ? 'on' : 'off'}) was never saved, and a newer choice (${sw.auto ? 'on' : 'off'}) has been saved since: that one stands.`);
+      unsavedSwitch = null;
+    }
+    const saved = sw.kind === 'missing' ? autoDefault === true : (sw.kind === 'ok' && sw.auto);
+    return { saved, effective: saved && (!unsavedSwitch || unsavedSwitch.on) };
+  }
+
+  /**
+   * Write the switch set here. `fresh`: the person just set it, so it is the
+   * newest choice there is. Otherwise (a retry) it is written only if no newer
+   * choice has been saved since. True when nothing is left unsaved.
+   */
+  function saveSwitch(fresh = false) {
+    if (!unsavedSwitch) return true;
+    if (!fresh) switchNow();      // drops it when a newer choice was saved
+    if (!unsavedSwitch) { try { onChange(); } catch (_) {} return true; }
+    const choice = unsavedSwitch;
+    if (!writeFileWhole(switchPath, JSON.stringify({ auto: choice.on, at: choice.at }))) return false;
+    unsavedSwitch = null;
+    switchTrouble = '';
+    if (!fresh) log(`[update] the switch (${choice.on ? 'on' : 'off'}) is saved now.`);
+    try { onChange(); } catch (_) {}
     return true;
   }
 
-  const isAuto = (r) => {
-    if (pendingAuto !== null) return pendingAuto;
-    if (!r.known) return false;
-    return typeof r.st.auto === 'boolean' ? r.st.auto : autoDefault;
-  };
-
-  // Shown, never acted on.
+  // Shown, never acted on. What this process learned last, if that is newer
+  // than what the state file holds (a file that could not be written).
   function cachedAvailable(st) {
-    const v = st.available && st.available.version;
+    const fileAt = Number.isFinite(st.lastCheckAt) ? st.lastCheckAt : -Infinity;
+    const a = (Number.isFinite(mem.checkAt) && mem.checkAt > fileAt) ? mem.available : st.available;
+    const v = a && a.version;
     return (parseVersion(v) && compareVersions(v, currentVersion) > 0) ? { version: v } : null;
   }
+
+  // A version this computer was taken back from: only the person installs it again.
+  const heldBack = (st, version) => !!version && (rolledBackSeen === version || (isObj(st.skipAuto) && st.skipAuto.version === version));
 
   const retryWait = (count) => timings.autoRetryMs * AUTO_RETRY_STEPS[Math.min(posInt(count) ? count : 1, AUTO_RETRY_STEPS.length) - 1];
 
@@ -312,28 +405,39 @@ export function createUpdater(opts) {
    * itself for that record, and it must not fetch that version again by itself:
    * `skipAuto` remembers it. The record itself is left alone: other processes
    * may still be waiting on it. "Update now" and any newer version still work.
+   *
+   * An install THIS process made is never "taken back", whatever the clock
+   * says: a clock that stepped back after it started (a laptop waking, a time
+   * sync) would otherwise date its own install before its own start.
    */
   function restartPending() {
+    const inst = pendingInstall();
+    return inst ? { version: inst.version } : null;
+  }
+  function pendingInstall() {
     const { st } = loadState();
     const inst = installRecord(st);
     if (!inst) return null;
     if (compareVersions(inst.version, currentVersion) <= 0) return null;
     // Another copy of the Bridge, in another folder, installed that one.
     if (typeof inst.path === 'string' && inst.path && !samePath(inst.path, targetPath, platform)) return null;
-    if (inst.at > now() + 60_000) return null;   // a clock that went backwards: not a record to act on
-    if (inst.at <= startedAt) {
+    const mine = isObj(installedHere) && inst.version === installedHere.version && inst.at === installedHere.at;
+    if (!mine && inst.at > now() + 60_000) return null;   // a clock that went backwards: not a record to act on
+    if (!mine && inst.at <= startedAt) {
       if (rolledBackSeen !== inst.version) {
         rolledBackSeen = inst.version;
         log(`[update] this ${currentVersion} was started after ${inst.version} was installed here, so this computer was taken back from ${inst.version}. It will not be installed again by itself; "Update now" still installs it.`);
       }
       if (rolledBackSaved !== inst.version) {
+        // The install cleared what was on offer, and the person should be
+        // offered it again (owner 2026-12-12): the next look fetches the list.
         if ((isObj(st.skipAuto) && st.skipAuto.version === inst.version)
-            || patchState((s) => { s.skipAuto = { version: inst.version, at: now() }; })) rolledBackSaved = inst.version;
+            || patchState((s) => { s.skipAuto = { version: inst.version, at: now() }; delete s.lastCheckAt; })) rolledBackSaved = inst.version;
       }
       return null;
     }
     if (!fs.existsSync(targetPath)) return null;
-    return { version: inst.version };
+    return inst;
   }
 
   // ── Fetching ───────────────────────────────────────────────────────────────
@@ -387,16 +491,29 @@ export function createUpdater(opts) {
    */
   async function check({ force = false } = {}) {
     if (!Array.isArray(trust.keys) || trust.keys.length === 0) return { ok: false, code: 'NO_TRUSTED_KEYS', message: 'This Bridge has no update keys built in.' };
-    const before = loadState().st;
+    const loaded = loadState();
+    const before = loaded.st;
+    // A forced check is the gate before a download. The newest version this
+    // computer has seen is in the state file: when the file is there but cannot
+    // be read, an empty "seen" would let a replayed older list through. Only
+    // the person's own "Update now" may go on past a file that is not a state
+    // file at all (it is lost either way, and their act replaces it).
+    if (force && (loaded.kind === 'unreadable' || (loaded.kind === 'garbage' && !manualNow))) {
+      return { ok: false, code: 'STATE_UNREADABLE', message: 'The update notes on this computer cannot be read.' };
+    }
     const t = now();
     if (!force) {
       const fresh = (at, every) => Number.isFinite(at) && t >= at && t - at < every;
-      if (fresh(before.lastCheckAt, timings.checkEveryMs) || fresh(before.lastTryAt, timings.retryEveryMs)) {
+      const newest = (a, b) => (Number.isFinite(a) && (!Number.isFinite(b) || a > b)) ? a : b;
+      if (fresh(newest(before.lastCheckAt, mem.checkAt), timings.checkEveryMs) || fresh(newest(before.lastTryAt, mem.tryAt), timings.retryEveryMs)) {
         return { ok: true, update: cachedAvailable(before), cached: true };
       }
     }
     const showChecking = phase === 'idle' || phase === 'failed';
     if (showChecking) setPhase('checking');
+    // Back to idle only if nothing else (an install the person asked for)
+    // moved the phase on meanwhile.
+    const done = () => { if (showChecking && phase === 'checking') setPhase('idle'); };
     let lastFailure = { ok: false, code: 'CHECK_FAILED', message: 'The update list could not be read.' };
     let verdict = null;
     for (const url of trust.manifestUrls) {
@@ -411,12 +528,24 @@ export function createUpdater(opts) {
         log(`[update] list not read (${lastFailure.code}): ${lastFailure.message}`);
       }
     }
+    // What this process learned is kept in memory only while the state file
+    // cannot take it; otherwise the file decides (another process may clear
+    // lastCheckAt on purpose, so that the list is fetched again).
     if (!verdict) {
-      patchState((s) => { s.lastTryAt = t; });
-      if (showChecking) setPhase('idle');
+      mem.tryAt = patchState((s) => { s.lastTryAt = t; }) ? NaN : t;
+      done();
       return lastFailure;
     }
-    patchState((s) => {
+    // The newest version seen is read again at the moment of writing: another
+    // Bridge process may have been shown a newer one while this one fetched.
+    let looked = false;
+    let stepBack = '';
+    const wrote = patchState((s) => {
+      looked = true;
+      if (verdict.update && parseVersion(s.highestSeen) && compareVersions(verdict.update.version, s.highestSeen) < 0) {
+        stepBack = s.highestSeen;
+        return false;
+      }
       s.lastCheckAt = t;
       delete s.lastTryAt;
       // The newest version this computer has been shown, also when this Bridge
@@ -426,8 +555,21 @@ export function createUpdater(opts) {
       if (parseVersion(seen) && (!parseVersion(s.highestSeen) || compareVersions(seen, s.highestSeen) > 0)) s.highestSeen = seen;
       if (verdict.update) s.available = { version: verdict.update.version, published: verdict.update.published };
       else delete s.available;
-    });
-    if (showChecking) setPhase('idle');
+      return true;
+    }, { person: manualNow });
+    if (stepBack) {
+      log(`[update] list refused (ROLLBACK): it offers ${verdict.update.version}, and this computer has since been shown ${stepBack}.`);
+      done();
+      return { ok: false, code: 'ROLLBACK', message: 'The update list is older than one this computer has already seen.' };
+    }
+    if (force && !looked) {
+      done();
+      return { ok: false, code: 'STATE_UNREADABLE', message: 'The update notes on this computer cannot be read.' };
+    }
+    mem.checkAt = wrote ? NaN : t;
+    mem.tryAt = NaN;
+    mem.available = (!wrote && verdict.update) ? { version: verdict.update.version, published: verdict.update.published } : null;
+    done();
     return verdict;
   }
 
@@ -462,10 +604,21 @@ export function createUpdater(opts) {
    * under its ".old-" name: nothing can start the Bridge until it is put back.
    * Only when nobody is in the middle of a swap (the lock). True when a
    * program was put back.
+   *
+   * An installer does not take the lock, and its own swap leaves the path
+   * empty for a moment (seconds, while a scanner holds the new file). Putting
+   * the old program back then would undo the install. So, unless the caller
+   * holds the lock (it is in the middle of its own swap), the path must have
+   * been empty at two looks at least `recoverAfterMs` apart.
    */
   function recover(haveLock = false) {
-    if (fs.existsSync(targetPath)) return false;
-    if (!haveLock && !takeLock()) return false;
+    if (fs.existsSync(targetPath)) { missingSince = null; return false; }
+    if (!haveLock) {
+      const t = now();
+      if (missingSince === null || t < missingSince) { missingSince = t; return false; }
+      if (t - missingSince < timings.recoverAfterMs) return false;
+      if (!takeLock()) return false;
+    }
     try {
       if (fs.existsSync(targetPath)) return false;
       const back = putProgramBack(targetPath) === true;
@@ -473,6 +626,7 @@ export function createUpdater(opts) {
       return back;
     } catch (_) { return false; } finally {
       if (!haveLock) releaseLock();
+      if (fs.existsSync(targetPath)) missingSince = null;
     }
   }
 
@@ -524,11 +678,12 @@ export function createUpdater(opts) {
     }
   }
 
-  // An automatic try obeys the switch until the last moment; an unknown state
-  // file counts as "off". A try the person asked for is not stopped by it.
+  // An automatic try obeys the switch until the last moment; a switch file
+  // that cannot be read counts as "off". A try the person asked for is not
+  // stopped by it.
   function switchStillOn() {
     if (manualNow) return;
-    if (!isAuto(loadState())) throw refusal('SWITCHED_OFF', 'Automatic updates were switched off before this one was installed.');
+    if (!switchNow().effective) throw refusal('SWITCHED_OFF', 'Automatic updates were switched off before this one was installed.');
   }
 
   /**
@@ -593,7 +748,7 @@ export function createUpdater(opts) {
       switchStillOn();            // the last moment the switch can stop an automatic try
       swap(targetPath, staged);   // throws with the old program back in place
       staged = null;
-      installedHere = { version: up.version, at: now(), from: currentVersion, path: targetPath };
+      installedHere = { version: up.version, at: now(), from: currentVersion, path: targetPath, manual: manualNow };
       const saved = patchState((s) => {
         s.installed = { ...installedHere };
         delete s.available;
@@ -601,7 +756,7 @@ export function createUpdater(opts) {
         delete s.skipAuto;
       }, { person: manualNow });
       if (!saved) log(`[update] ${names.state} could not be written. This process knows about the install; other Bridge processes will not until they restart.`);
-      memFail = { version: '', count: 0 };
+      memFail = { version: '', count: 0, at: NaN };
       rolledBackSeen = '';
       log(`[update] ${up.version} is in place (was ${currentVersion}). It takes over when this process ends.`);
       setPhase('idle');
@@ -618,7 +773,7 @@ export function createUpdater(opts) {
       // A swap that could not put the old program back must not leave the path empty.
       recover(true);
       const wasManual = manualNow;
-      memFail = { version, count: memFail.version === version ? memFail.count + 1 : 1 };
+      memFail = { version, count: memFail.version === version ? memFail.count + 1 : 1, at: now() };
       let count = memFail.count;
       let everManual = wasManual;
       patchState((s) => {
@@ -647,28 +802,36 @@ export function createUpdater(opts) {
     const c = await check();
     if (!c.ok || !c.update) return c;
     if (restartPending()) return c;
-    const r = loadState();          // after restartPending: it may have written skipAuto
-    if (!isAuto(r)) return c;
-    const st = r.st;
-    // This computer was taken back from that version: only the person installs it again.
-    if (rolledBackSeen === c.update.version || (isObj(st.skipAuto) && st.skipAuto.version === c.update.version)) return c;
-    // It failed before: wait, longer each time. A time in the future (the clock
-    // was changed) holds nothing back.
-    const le = st.lastError;
+    if (!switchNow().effective) return c;
+    const st = loadState().st;      // after restartPending: it may have written skipAuto
+    if (heldBack(st, c.update.version)) return c;
+    // It failed before: wait, longer each time. The written record, or this
+    // process's own when that is newer (a state file that cannot be written).
+    // A time in the future (the clock was changed) holds nothing back.
+    let le = (isObj(st.lastError) && st.lastError.version === c.update.version && Number.isFinite(st.lastError.at)) ? st.lastError : null;
+    if (memFail.version === c.update.version && Number.isFinite(memFail.at) && (!le || memFail.at > le.at)) le = memFail;
     const t = now();
-    if (isObj(le) && le.version === c.update.version && Number.isFinite(le.at) && le.at <= t && t - le.at < retryWait(le.count)) return c;
+    if (le && le.at <= t && t - le.at < retryWait(le.count)) return c;
     return apply({ manual: false });
   }
 
-  /** The person's switch. Off also stops an automatic download in flight. */
+  /**
+   * The person's switch. Written to its own file at once; if that cannot be
+   * done, this process keeps to it (an "off" at once, an "on" once saved),
+   * tries again on every retrySwitch(), and Pinako is shown what is saved, so
+   * a choice that did not stick is seen not to.
+   */
   function setAuto(on) {
-    pendingAuto = on === true;
-    if (!patchState(() => {}, { person: true })) {
-      log(`[update] the switch (${pendingAuto ? 'on' : 'off'}) could not be written to ${names.state} yet. This process keeps to it and writes it when it can.`);
+    unsavedSwitch = { on: on === true, at: now() };
+    if (!saveSwitch(true)) {
+      log(`[update] the switch (${on === true ? 'on' : 'off'}) could not be saved to ${names.switch}. This process keeps to it and tries again every few seconds; Pinako is shown what is saved.`);
     }
-    if (on !== true && busy && !manualNow && stopAuto) { try { stopAuto(); } catch (_) {} }
+    if (!switchNow().effective && busy && !manualNow && stopAuto) { try { stopAuto(); } catch (_) {} }
     try { onChange(); } catch (_) {}
   }
+
+  /** Called on the host's short poll: write a switch that could not be written yet. */
+  function retrySwitch() { return saveSwitch(false); }
 
   /**
    * What Pinako is told. state:
@@ -681,20 +844,32 @@ export function createUpdater(opts) {
    *                the install, and from the second failure in a row when it
    *                was automatic. It stays until that version installs or a
    *                newer one is on offer.
+   * auto: the switch as it is saved for this computer.
+   * manual: true when the person's own press decides this update, whatever the
+   *   switch says: a version this computer was taken back from (it is not
+   *   installed by itself again), or a try the person asked for, on its way in
+   *   or in place. Pinako shows it as it would with the switch off. Absent
+   *   otherwise.
    */
   function status() {
-    const r = loadState();
-    const st = r.st;
-    const out = { can: true, auto: isAuto(r), state: 'none', version: '' };
+    const st = loadState().st;
+    const out = { can: true, auto: switchNow().saved, state: 'none', version: '' };
     if (phase === 'downloading' || phase === 'verifying') {
       out.state = phase; out.version = phaseVersion;
       if (phase === 'downloading') out.progress = Math.max(0, Math.min(1, progress));
+      if (manualNow) out.manual = true;
       return out;
     }
-    const pending = restartPending();
-    if (pending) { out.state = 'installed'; out.version = pending.version; return out; }
+    const pending = pendingInstall();
+    if (pending) {
+      out.state = 'installed'; out.version = pending.version;
+      if (pending.manual === true) out.manual = true;
+      return out;
+    }
     const avail = cachedAvailable(st);
-    if (phase === 'failed' && failShown) {
+    // This process's own failure, unless a different (newer) version is on
+    // offer by now: that one is the news.
+    if (phase === 'failed' && failShown && !(phaseVersion && avail && avail.version !== phaseVersion)) {
       out.state = 'failed'; out.code = failCode; out.version = phaseVersion || (avail ? avail.version : '');
       return out;
     }
@@ -704,7 +879,10 @@ export function createUpdater(opts) {
       out.state = 'failed'; out.code = cleanCode(le.code); out.version = avail.version;
       return out;
     }
-    if (avail) { out.state = 'available'; out.version = avail.version; }
+    if (avail) {
+      out.state = 'available'; out.version = avail.version;
+      if (heldBack(st, avail.version)) out.manual = true;
+    }
     return out;
   }
 
@@ -732,5 +910,9 @@ export function createUpdater(opts) {
     }
   }
 
-  return { check, apply, tick, status, setAuto, restartPending, cleanOldCopies, recover };
+  // A download or a check before a swap is under way: the host must not end
+  // this process for a new build now.
+  const isBusy = () => busy;
+
+  return { check, apply, tick, status, setAuto, retrySwitch, restartPending, cleanOldCopies, recover, isBusy };
 }
