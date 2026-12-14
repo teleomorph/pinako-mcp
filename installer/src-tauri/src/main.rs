@@ -1381,12 +1381,44 @@ fn never_the_current_folder() {
     std::env::set_var("NoDefaultCurrentDirectoryInExePath", "1");
 }
 
+// ── DLL search path (Windows) ────────────────────────────────────────────────
+// `/DEPENDENTLOADFLAG:0x800` in build.rs restricts static imports loaded before
+// `main` to System32. DLLs loaded dynamically after startup without a full path
+// (such as delay-loaded `version.dll` or `PROPSYS.dll`) still search the
+// installer's own folder unless the process default DLL directories are also
+// locked to System32.
+
+#[cfg(target_os = "windows")]
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn only_system32_dlls() {
+    // SAFETY: SetDefaultDllDirectories accepts a LOAD_LIBRARY_SEARCH_* bitmask
+    // and updates the process-wide default DLL search path; no pointers cross
+    // the FFI boundary.
+    let ok = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    assert!(
+        ok != 0,
+        "SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) failed: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 fn main() {
-    // First, before any program is started.
+    // First, before any DLL is loaded dynamically or any program is started.
     #[cfg(target_os = "windows")]
-    never_the_current_folder();
+    {
+        only_system32_dlls();
+        never_the_current_folder();
+    }
 
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
