@@ -42,22 +42,25 @@ const SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   '$s = Get-AuthenticodeSignature -LiteralPath $env:PINAKO_UPDATE_SIG_FILE',
   '$c = $s.SignerCertificate',
-  "$ekus = @(); $root = ''",
+  "$ekus = @(); $root = ''; $faultNames = @()",
   'if ($c) {',
   '  $ekus = @($c.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId })',
   '  $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain',
   "  $chain.ChainPolicy.RevocationMode = 'Online'",
   "  $chain.ChainPolicy.RevocationFlag = 'ExcludeRoot'",
-  '  $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(15)',
+  // Short: a network that drops Microsoft's certificate traffic must not run the
+  // whole check past readWindowsSignature's own time limit (three lookups).
+  '  $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(5)',
   '  $carried = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection',
   '  try { $carried.Import($env:PINAKO_UPDATE_SIG_FILE) } catch { }',
   '  [void]$chain.ChainPolicy.ExtraStore.AddRange($carried)',
   '  [void]$chain.Build($c)',
   "  $allowed = @('NoError', 'NotTimeValid', 'NotTimeNested', 'CtlNotTimeValid', 'RevocationStatusUnknown', 'OfflineRevocation')",
   '  $faults = @($chain.ChainStatus | Where-Object { $allowed -notcontains [string]$_.Status })',
+  '  $faultNames = @($faults | ForEach-Object { [string]$_.Status })',
   '  if ($faults.Count -eq 0 -and $chain.ChainElements.Count -gt 0) { $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint }',
   '}',
-  "@{ status = [string]$s.Status; ekus = $ekus; root = [string]$root; timestamped = [bool]$s.TimeStamperCertificate } | ConvertTo-Json -Compress",
+  "@{ status = [string]$s.Status; ekus = $ekus; root = [string]$root; faults = $faultNames; timestamped = [bool]$s.TimeStamperCertificate } | ConvertTo-Json -Compress",
 ].join('; ');
 
 // The full path, never the bare name: Windows looks for a bare program name in
@@ -79,7 +82,8 @@ export function readWindowsSignature(file, { timeoutMs = 60_000, run = execFile 
         const o = JSON.parse(String(stdout).trim());
         if (!o || typeof o.status !== 'string') return resolve(null);
         const ekus = Array.isArray(o.ekus) ? o.ekus.filter((e) => typeof e === 'string') : (typeof o.ekus === 'string' ? [o.ekus] : []);
-        resolve({ status: o.status, ekus, root: typeof o.root === 'string' ? o.root : '', timestamped: o.timestamped === true });
+        const faults = Array.isArray(o.faults) ? o.faults.filter((e) => typeof e === 'string') : (typeof o.faults === 'string' ? [o.faults] : []);
+        resolve({ status: o.status, ekus, root: typeof o.root === 'string' ? o.root : '', faults, timestamped: o.timestamped === true });
       } catch (_) { resolve(null); }
     });
   });
@@ -109,6 +113,7 @@ export async function checkWindowsSignature(file, signers, opts) {
   const found = await readWindowsSignature(file, opts);
   if (!found) return { ok: false, code: 'SIGNATURE_UNREADABLE', message: 'Windows could not check who signed the download.' };
   if (found.status !== 'Valid') return { ok: false, code: 'CODE_SIGNATURE_BAD', message: `The download is not properly signed (${found.status}).` };
+  if ((found.faults || []).includes('Revoked')) return { ok: false, code: 'CODE_SIGNATURE_REVOKED', message: 'The certificate the download was signed with has been withdrawn.' };
   if (!signerMatches(found, signers)) return { ok: false, code: 'CODE_SIGNER_WRONG', message: 'The download is signed, but not by Pinako.' };
   if (opts && opts.requireTimestamp === true && found.timestamped !== true) {
     return { ok: false, code: 'CODE_SIGNATURE_NOT_TIMESTAMPED', message: 'The file is signed but carries no timestamp, so its signature ends with the three-day certificate.' };

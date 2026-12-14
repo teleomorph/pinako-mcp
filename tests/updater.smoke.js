@@ -1038,6 +1038,9 @@ const refused = async (c, code, { list = false } = {}) => {
   assert.equal((await checkWindowsSignature('x', pin, { run: says({ timestamped: false }), requireTimestamp: true })).code, 'CODE_SIGNATURE_NOT_TIMESTAMPED');
   assert.equal((await checkWindowsSignature('x', pin, { run: says({}), requireTimestamp: true })).code, 'CODE_SIGNATURE_NOT_TIMESTAMPED', 'no word about it is not a yes');
   assert.equal((await checkWindowsSignature('x', pin, { run: says({ timestamped: true }), requireTimestamp: true })).ok, true);
+  // A revoked signing certificate says so, even where Windows still calls the file Valid.
+  assert.equal((await checkWindowsSignature('x', pin, { run: says({ root: '', faults: ['Revoked'] }) })).code, 'CODE_SIGNATURE_REVOKED');
+  assert.equal((await checkWindowsSignature('x', pin, { run: says({ root: '', faults: 'Revoked' }) })).code, 'CODE_SIGNATURE_REVOKED', 'one fault comes as a bare string');
   // PowerShell is started by its full path, never by a bare name.
   let sawProgram = '';
   await readWindowsSignature('x', { run: (file, args, o, cb) => { sawProgram = file; cb(null, '{}'); } });
@@ -1072,7 +1075,8 @@ const refused = async (c, code, { list = false } = {}) => {
   // The real thing, where there is a signed program to ask about (this node).
   if (process.platform === 'win32') {
     const real = await readWindowsSignature(process.execPath);
-    if (real && real.status === 'Valid') {
+    assert.ok(real, 'Windows answered about this node (no answer is a failure here, never a skip)');
+    if (real.status === 'Valid') {
       assert.ok(real.ekus.includes('1.3.6.1.5.5.7.3.3') && real.root, 'Windows names the signer');
       assert.equal((await checkWindowsSignature(process.execPath, [{ eku: '1.3.6.1.5.5.7.3.3', rootThumbprint: real.root }])).ok, true);
       assert.equal((await checkWindowsSignature(process.execPath, pin)).code, 'CODE_SIGNER_WRONG');
