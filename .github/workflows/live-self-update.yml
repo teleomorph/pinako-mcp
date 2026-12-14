@@ -1,0 +1,59 @@
+# Live test of the Bridge self-update on Linux, with packaged TEST builds made
+# on the runner itself (tests/live-update/). Nothing is published: the builds
+# trust throwaway test keys and a 127.0.0.1 address, and are thrown away with
+# the runner. Only the results file is kept.
+name: Live self-update test (Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/bridge-auto-update']
+    paths:
+      - 'update/**'
+      - 'host.js'
+      - 'setup/build.js'
+      - 'setup/update-release.js'
+      - 'setup/replace-binary.js'
+      - 'tests/live-update/**'
+      - '.github/workflows/live-self-update.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            target: node24-linux-arm64
+            platform: linux-arm64
+          - runner: ubuntu-24.04
+            target: node24-linux-x64
+            platform: linux-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - name: Make test keys, two test builds and a signed list
+        env:
+          LIVE_WORK: ${{ runner.temp }}/live
+        run: node tests/live-update/prepare.mjs --target ${{ matrix.target }}
+      - name: Run every case
+        env:
+          LIVE_WORK: ${{ runner.temp }}/live
+          PLATFORM_KEY: ${{ matrix.platform }}
+          THROWAWAY: ${{ runner.temp }}/cases
+        run: node tests/live-update/driver.mjs
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-self-update-${{ matrix.platform }}
+          path: ${{ runner.temp }}/live/results-*.json
+          if-no-files-found: warn
