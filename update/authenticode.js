@@ -23,6 +23,16 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 
 // The file's path travels in the environment, never in the command text.
+//
+// The chain that names the root: built with the certificates the signature
+// carries (the file holds the whole chain), so a computer that cannot reach
+// Microsoft's certificate servers still finds the intermediate one (seen in a
+// Windows Sandbox with no network, 2026-12-14: before this, every signed update
+// was refused there as CODE_SIGNER_WRONG). The chain must also be TRUSTED: the
+// carried certificates only help find the path, and a root the computer does not
+// trust ends it with no root at all. Two things are left to Windows' own verdict
+// ($s.Status): revocation (no network may mean no answer) and the signing
+// certificate's three-day life (the timestamp is what keeps it good).
 const SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   '$s = Get-AuthenticodeSignature -LiteralPath $env:PINAKO_UPDATE_SIG_FILE',
@@ -31,8 +41,12 @@ const SCRIPT = [
   'if ($c) {',
   '  $ekus = @($c.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId })',
   '  $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain',
-  '  [void]$chain.Build($c)',
-  '  if ($chain.ChainElements.Count -gt 0) { $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint }',
+  "  $chain.ChainPolicy.RevocationMode = 'NoCheck'",
+  "  $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid, IgnoreCtlNotTimeValid, IgnoreNotTimeNested'",
+  '  $carried = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection',
+  '  try { $carried.Import($env:PINAKO_UPDATE_SIG_FILE) } catch { }',
+  '  [void]$chain.ChainPolicy.ExtraStore.AddRange($carried)',
+  '  if ($chain.Build($c) -and $chain.ChainElements.Count -gt 0) { $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint }',
   '}',
   "@{ status = [string]$s.Status; ekus = $ekus; root = [string]$root; timestamped = [bool]$s.TimeStamperCertificate } | ConvertTo-Json -Compress",
 ].join('; ');

@@ -1047,6 +1047,20 @@ const refused = async (c, code, { list = false } = {}) => {
   await readWindowsSignature('C:\\a b\\"; calc; ".exe', { run: (file, args, o, cb) => { sawArgs = args; sawEnv = o.env; cb(null, '{"status":"NotSigned","ekus":[],"root":""}'); } });
   assert.equal(sawArgs.join(' ').includes('calc'), false);
   assert.equal(sawEnv.PINAKO_UPDATE_SIG_FILE, 'C:\\a b\\"; calc; ".exe');
+  // The chain that names the root is built with the certificates the signature
+  // carries, and counts only when Windows trusts it. Without the carried ones, a
+  // computer that cannot reach Microsoft's certificate servers refused every
+  // signed update (CODE_SIGNER_WRONG; Windows Sandbox with no network,
+  // 2026-12-14). Only a computer like that shows the difference live, so the
+  // script is held to it here.
+  {
+    const src = fs.readFileSync(new URL('../update/authenticode.js', import.meta.url), 'utf8');
+    assert.match(src, /\$carried\.Import\(\$env:PINAKO_UPDATE_SIG_FILE\)/, 'the signature\'s own certificates are read');
+    assert.match(src, /ChainPolicy\.ExtraStore\.AddRange\(\$carried\)/, 'and offered to the chain');
+    assert.match(src, /if \(\$chain\.Build\(\$c\) -and /, 'a root counts only from a chain Windows trusts');
+    assert.match(src, /RevocationMode = 'NoCheck'/, 'revocation is left to Windows\' own verdict (no network, no answer)');
+    assert.match(src, /IgnoreNotTimeValid/, 'the three-day certificate is carried by the timestamp');
+  }
   // The real thing, where there is a signed program to ask about (this node).
   if (process.platform === 'win32') {
     const real = await readWindowsSignature(process.execPath);
