@@ -37,7 +37,10 @@ export const PRODUCTION_TRUST = Object.freeze({
   product: 'pinako-ai-bridge',
   line: 1,
   keys: Object.freeze([
-    // Filled in by `node setup/update-release.js keygen` (see the doc above).
+    // Made by `node setup/update-release.js keygen` on 2026-12-14. p1 signs
+    // the lists; b1 is the spare, kept off this computer.
+    Object.freeze({ id: 'p1', x: 'rC55xAwA9saFSDJDc3gJLwKhzD8nqH3CPYVwJ6BAP3Y' }),
+    Object.freeze({ id: 'b1', x: '4CRFA3f-BbtxMq_LSvFZzQ2FWlqCGDygjX3-ZUZqHgo' }),
   ]),
   manifestUrls: Object.freeze([
     'https://raw.githubusercontent.com/teleomorph/pinako-mcp/main/updates/bridge-1.json',
