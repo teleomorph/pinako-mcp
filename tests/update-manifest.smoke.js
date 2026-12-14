@@ -162,7 +162,7 @@ for (const s of PRODUCTION_TRUST.windowsSigners) {
 assert.equal(platformKey('win32', 'x64'), 'win32-x64');
 assert.equal(assetName('win32-x64'), 'pinako-mcp-service-win32-x64.exe');
 assert.equal(assetName('linux-x64'), 'pinako-mcp-service-linux-x64');
-assert.deepEqual([...SELF_UPDATE_PLATFORMS], ['win32-x64', 'linux-x64'], 'Windows and Linux x64 update themselves; others only once proven');
+assert.deepEqual([...SELF_UPDATE_PLATFORMS], ['win32-x64', 'linux-x64', 'linux-arm64'], 'Windows and Linux update themselves; others only once proven');
 
 // ── The release tool, run as it is run at a release ─────────────────────────
 {

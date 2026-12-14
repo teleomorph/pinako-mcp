@@ -31,9 +31,10 @@ const ROOT = path.join(__dirname, '..');
 
 // The computers whose Bridge may update itself. Every other one stays on the
 // "download the update" notice until its build can be swapped safely (macOS is
-// not signed or notarized yet). linux-x64 was proven end to end with packaged
-// test builds on 2026-12-13; linux-arm64 has not been run yet.
-export const SELF_UPDATE_PLATFORMS = Object.freeze(['win32-x64', 'linux-x64']);
+// not signed or notarized yet). Linux was proven end to end with packaged test
+// builds (tests/live-update/): x64 in WSL on 2026-12-13, arm64 and x64 on
+// GitHub's own runners on 2026-12-14 (.github/workflows/live-self-update.yml).
+export const SELF_UPDATE_PLATFORMS = Object.freeze(['win32-x64', 'linux-x64', 'linux-arm64']);
 
 /** The name a build is published under: pinako-mcp-service-win32-x64.exe */
 export function assetName(platformKey) {
