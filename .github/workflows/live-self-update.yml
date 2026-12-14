@@ -7,7 +7,7 @@ name: Live self-update test (Linux)
 on:
   workflow_dispatch:
   push:
-    branches: ['claude/bridge-auto-update']
+    branches: ['main']
     paths:
       - 'update/**'
       - 'host.js'
