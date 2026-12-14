@@ -59,6 +59,7 @@ node tests/browser-choice.smoke.js    # which browser a call lands in: a brand t
 node tests/shim-slow-bridge.smoke.js  # the shim holds tools/list for a Bridge that is open but slow (about 40s)
 node tests/update-manifest.smoke.js   # self-update: a release list is believed only when signed, for this line, and newer
 node tests/updater.smoke.js           # self-update: a good release is swapped in; anything tampered or off-site is refused
+node tests/pe-load-flags.smoke.js     # the build refuses a GUI installer that would load a DLL left beside it
 node tests/update-host.smoke.js       # self-update as Pinako sees it: told, asked, swapped, and ended only at a quiet moment (about a minute)
 ```
 

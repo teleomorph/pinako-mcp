@@ -47,6 +47,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PRODUCTION_TRUST, readTestTrust } from '../update/trust.js';
 import { findSigningTools, signAndCheck } from './sign-windows.js';
+import { assertSystem32Only } from './pe-load-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT      = path.join(__dirname, '..');
@@ -228,6 +229,14 @@ function buildTauriInstaller() {
     tauriExe = path.join(targetDir, 'pinako-installer');
     const suffix = process.platform === 'linux' ? 'linux' : 'mac';
     setupOut = path.join(DIST, `pinako-ai-bridge-setup-${suffix}`);
+  }
+
+  // People start this file from Downloads, where a web page can leave files.
+  // It must take its imported DLLs from System32 only, or a planted DLL runs
+  // (installer/src-tauri/build.rs puts the setting in). Check the finished
+  // file itself: one that lost the setting never reaches dist/.
+  if (process.platform === 'win32') {
+    assertSystem32Only(fs.readFileSync(tauriExe), path.basename(tauriExe));
   }
 
   fs.copyFileSync(tauriExe, setupOut);
