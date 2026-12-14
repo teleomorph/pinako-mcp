@@ -1473,4 +1473,221 @@ mod lookup_tests {
         assert!(!run(true), "a program in the current folder ran with the switch on");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(target_env = "msvc")]
+    fn pe_dependent_load_flags(bytes: &[u8]) -> Result<u16, String> {
+        let u16_at = |off: usize| -> Result<u16, String> {
+            let b = bytes.get(off..off + 2).ok_or("truncated PE (u16)")?;
+            Ok(u16::from_le_bytes([b[0], b[1]]))
+        };
+        let u32_at = |off: usize| -> Result<u32, String> {
+            let b = bytes.get(off..off + 4).ok_or("truncated PE (u32)")?;
+            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        if bytes.get(0..2) != Some(b"MZ") {
+            return Err("missing MZ header".into());
+        }
+        let pe = u32_at(0x3c)? as usize;
+        if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
+            return Err("missing PE signature".into());
+        }
+        let num_sections = u16_at(pe + 6)? as usize;
+        let opt_size = u16_at(pe + 20)? as usize;
+        let opt = pe + 24;
+        let magic = u16_at(opt)?;
+        let (rva_count_off, data_dirs_off, dep_flags_off) = match magic {
+            0x020b => (opt + 108, opt + 112, 0x4eusize), // PE32+ (64-bit)
+            0x010b => (opt + 92, opt + 96, 0x36usize),   // PE32 (32-bit)
+            other => return Err(format!("unexpected PE optional header magic 0x{other:04x}")),
+        };
+        if u32_at(rva_count_off)? <= 10 {
+            return Err("PE has no load config data directory".into());
+        }
+        let load_cfg_rva = u32_at(data_dirs_off + 10 * 8)?;
+        if load_cfg_rva == 0 {
+            return Err("PE load config RVA is 0".into());
+        }
+        let sections = opt + opt_size;
+        let mut load_cfg_off = None;
+        for i in 0..num_sections {
+            let sh = sections + i * 40;
+            let vaddr = u32_at(sh + 12)?;
+            let raw_size = u32_at(sh + 16)?;
+            let raw_ptr = u32_at(sh + 20)?;
+            if load_cfg_rva >= vaddr && (load_cfg_rva - vaddr) < raw_size {
+                load_cfg_off = Some((raw_ptr + (load_cfg_rva - vaddr)) as usize);
+                break;
+            }
+        }
+        let off = load_cfg_off.ok_or("load config RVA not mapped to any section")?;
+        let cfg_size = u32_at(off)? as usize;
+        if cfg_size < dep_flags_off + 2 {
+            return Err(format!("load config too small ({cfg_size} bytes) for DependentLoadFlags"));
+        }
+        u16_at(off + dep_flags_off)
+    }
+
+    #[cfg(target_env = "msvc")]
+    #[test]
+    fn dependent_load_flags_lock_static_imports_to_system32() {
+        let exe = std::env::current_exe().unwrap();
+        let bytes = std::fs::read(&exe).unwrap();
+        let flags = pe_dependent_load_flags(&bytes).expect("could not read PE load config");
+        assert_eq!(
+            flags,
+            LOAD_LIBRARY_SEARCH_SYSTEM32 as u16,
+            "expected DependentLoadFlags=0x0800 in {}, got 0x{flags:04x}",
+            exe.display()
+        );
+        // Ensure build.rs applies the flag to the installer binary, not only tests.
+        let build_rs = include_str!("../build.rs");
+        assert!(
+            build_rs.contains("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800"),
+            "build.rs must pass /DEPENDENTLOADFLAG:0x800 to binary targets"
+        );
+    }
+
+    #[test]
+    fn main_locks_dll_and_exe_search_before_tauri() {
+        let src = include_str!("main.rs");
+        let after_sig = src.split_once("\nfn main()").expect("fn main() missing").1;
+        let body_end = after_sig.find("\n}").expect("end of fn main() missing");
+        let code: String = after_sig[..body_end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tauri_pos = code.find("tauri::Builder").expect("tauri::Builder missing in main");
+        let dll_pos = code
+            .find("only_system32_dlls();")
+            .expect("main does not call only_system32_dlls()");
+        let cwd_pos = code
+            .find("never_the_current_folder();")
+            .expect("main does not call never_the_current_folder()");
+        assert!(dll_pos < tauri_pos, "only_system32_dlls() must run before tauri::Builder");
+        assert!(cwd_pos < tauri_pos, "never_the_current_folder() must run before tauri::Builder");
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        fn FreeLibrary(module: *mut std::ffi::c_void) -> i32;
+        fn GetModuleFileNameW(module: *mut std::ffi::c_void, buf: *mut u16, size: u32) -> u32;
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+
+    fn try_load_dll(name: &str) -> Result<String, i32> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: wide is NUL-terminated; any non-null handle is freed before returning.
+        unsafe {
+            let h = LoadLibraryW(wide.as_ptr());
+            if h.is_null() {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+            let mut buf = vec![0u16; 32768];
+            let len = GetModuleFileNameW(h, buf.as_mut_ptr(), buf.len() as u32) as usize;
+            FreeLibrary(h);
+            Ok(String::from_utf16_lossy(&buf[..len]))
+        }
+    }
+
+    // Helper invoked in a child copy of the test binary so SetDefaultDllDirectories
+    // does not mutate the parent test runner's process-wide DLL search path.
+    #[test]
+    fn dll_load_probe() {
+        let Ok(mode) = std::env::var("PINAKO_DLL_PROBE") else { return };
+        // Suppress Windows's modal "Bad Image" popup when LoadLibraryW hits junk bytes.
+        // SAFETY: SetErrorMode takes a plain bitmask (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX).
+        unsafe { SetErrorMode(0x0003); }
+        if mode == "after" {
+            only_system32_dlls();
+        }
+        let app = try_load_dll("pinako-dll-probe-app.dll");
+        let cwd = try_load_dll("pinako-dll-probe-cwd.dll");
+        let ver = try_load_dll("version.dll");
+        let fmt = |r: Result<String, i32>| match r {
+            Ok(p) => format!("ok:{p}"),
+            Err(e) => format!("err:{e}"),
+        };
+        println!("PROBE app={} cwd={} ver={}", fmt(app), fmt(cwd), fmt(ver));
+    }
+
+    // What a web page could leave in Downloads: a DLL beside the installer (or
+    // in the current folder) loaded dynamically via LoadLibrary without a path.
+    #[test]
+    fn a_planted_dll_is_not_loaded_from_the_app_or_current_folder() {
+        const ERROR_MOD_NOT_FOUND: i32 = 126;
+        const ERROR_BAD_EXE_FORMAT: i32 = 193;
+
+        let root = std::env::temp_dir().join(format!("pinako-dll-lookup-{}", std::process::id()));
+        let app_dir = root.join("app");
+        let cwd_dir = root.join("cwd");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+
+        let exe = app_dir.join("probe.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let junk = b"JUNK\0\x01\x02\x03";
+        std::fs::write(app_dir.join("pinako-dll-probe-app.dll"), junk).unwrap();
+        std::fs::write(app_dir.join("version.dll"), junk).unwrap();
+        std::fs::write(cwd_dir.join("pinako-dll-probe-cwd.dll"), junk).unwrap();
+
+        let run_probe = |mode: &str| -> String {
+            let out = Command::new(&exe)
+                .args(["lookup_tests::dll_load_probe", "--exact", "--nocapture"])
+                .current_dir(&cwd_dir)
+                .env("PINAKO_DLL_PROBE", mode)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "probe ({mode}) failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout
+                .lines()
+                .find(|l| l.starts_with("PROBE "))
+                .unwrap_or_else(|| panic!("missing PROBE line in:\n{stdout}"))
+                .to_string()
+        };
+
+        // Without only_system32_dlls(), Windows opens the planted files (bad image).
+        let before = run_probe("before");
+        assert!(
+            before.contains(&format!("app=err:{ERROR_BAD_EXE_FORMAT}")),
+            "before-fix probe did not hit planted app-dir DLL: {before}"
+        );
+        assert!(
+            before.contains(&format!("cwd=err:{ERROR_BAD_EXE_FORMAT}")),
+            "before-fix probe did not hit planted cwd DLL: {before}"
+        );
+        assert!(
+            before.contains(&format!("ver=err:{ERROR_BAD_EXE_FORMAT}")),
+            "before-fix probe did not hit planted version.dll: {before}"
+        );
+
+        // With only_system32_dlls(), planted files in app dir and cwd are skipped
+        // and version.dll resolves from System32.
+        let after = run_probe("after");
+        assert!(
+            after.contains(&format!("app=err:{ERROR_MOD_NOT_FOUND}")),
+            "after-fix probe still opened planted app-dir DLL: {after}"
+        );
+        assert!(
+            after.contains(&format!("cwd=err:{ERROR_MOD_NOT_FOUND}")),
+            "after-fix probe still opened planted cwd DLL: {after}"
+        );
+        let ver_path = after
+            .split("ver=ok:")
+            .nth(1)
+            .unwrap_or_else(|| panic!("after-fix probe did not load System32 version.dll: {after}"));
+        assert!(
+            ver_path.to_ascii_lowercase().contains("\\system32\\version.dll"),
+            "version.dll did not come from System32: {ver_path}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
