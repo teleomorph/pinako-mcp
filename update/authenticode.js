@@ -28,11 +28,16 @@ import path from 'node:path';
 // carries (the file holds the whole chain), so a computer that cannot reach
 // Microsoft's certificate servers still finds the intermediate one (seen in a
 // Windows Sandbox with no network, 2026-12-14: before this, every signed update
-// was refused there as CODE_SIGNER_WRONG). The chain must also be TRUSTED: the
-// carried certificates only help find the path, and a root the computer does not
-// trust ends it with no root at all. Two things are left to Windows' own verdict
-// ($s.Status): revocation (no network may mean no answer) and the signing
-// certificate's three-day life (the timestamp is what keeps it good).
+// was refused there as CODE_SIGNER_WRONG). The chain must also be SOUND: the
+// carried certificates only help find the path, so the root counts only when the
+// chain has no fault but these, which are allowed:
+//  - the signing certificate's three-day life has ended (NotTimeValid and kin):
+//    the timestamp keeps the signature good, and Windows' Valid already says so;
+//  - revocation could not be checked (no network): Windows' own Valid stands.
+// A certificate Microsoft REVOKED is a fault, so a revoked signing identity is
+// refused even though Get-AuthenticodeSignature may still call it Valid (review
+// round of 2026-12-14). So is a root the computer does not trust, a broken
+// signature in the chain, or a chain that does not reach a root.
 const SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   '$s = Get-AuthenticodeSignature -LiteralPath $env:PINAKO_UPDATE_SIG_FILE',
@@ -41,12 +46,16 @@ const SCRIPT = [
   'if ($c) {',
   '  $ekus = @($c.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId })',
   '  $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain',
-  "  $chain.ChainPolicy.RevocationMode = 'NoCheck'",
-  "  $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid, IgnoreCtlNotTimeValid, IgnoreNotTimeNested'",
+  "  $chain.ChainPolicy.RevocationMode = 'Online'",
+  "  $chain.ChainPolicy.RevocationFlag = 'ExcludeRoot'",
+  '  $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(15)',
   '  $carried = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection',
   '  try { $carried.Import($env:PINAKO_UPDATE_SIG_FILE) } catch { }',
   '  [void]$chain.ChainPolicy.ExtraStore.AddRange($carried)',
-  '  if ($chain.Build($c) -and $chain.ChainElements.Count -gt 0) { $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint }',
+  '  [void]$chain.Build($c)',
+  "  $allowed = @('NoError', 'NotTimeValid', 'NotTimeNested', 'CtlNotTimeValid', 'RevocationStatusUnknown', 'OfflineRevocation')",
+  '  $faults = @($chain.ChainStatus | Where-Object { $allowed -notcontains [string]$_.Status })',
+  '  if ($faults.Count -eq 0 -and $chain.ChainElements.Count -gt 0) { $root = $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint }',
   '}',
   "@{ status = [string]$s.Status; ekus = $ekus; root = [string]$root; timestamped = [bool]$s.TimeStamperCertificate } | ConvertTo-Json -Compress",
 ].join('; ');

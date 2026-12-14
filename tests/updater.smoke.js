@@ -1057,9 +1057,17 @@ const refused = async (c, code, { list = false } = {}) => {
     const src = fs.readFileSync(new URL('../update/authenticode.js', import.meta.url), 'utf8');
     assert.match(src, /\$carried\.Import\(\$env:PINAKO_UPDATE_SIG_FILE\)/, 'the signature\'s own certificates are read');
     assert.match(src, /ChainPolicy\.ExtraStore\.AddRange\(\$carried\)/, 'and offered to the chain');
-    assert.match(src, /if \(\$chain\.Build\(\$c\) -and /, 'a root counts only from a chain Windows trusts');
-    assert.match(src, /RevocationMode = 'NoCheck'/, 'revocation is left to Windows\' own verdict (no network, no answer)');
-    assert.match(src, /IgnoreNotTimeValid/, 'the three-day certificate is carried by the timestamp');
+    assert.match(src, /if \(\$faults\.Count -eq 0 -and /, 'a root counts only from a chain with no fault');
+    assert.match(src, /RevocationMode = 'Online'/, 'a revoked signing certificate is looked for');
+    const allowed = /\$allowed = @\(([^)]*)\)/.exec(src);
+    assert.ok(allowed, 'the faults a sound chain may have are listed');
+    const names = allowed[1].split(',').map((s) => s.trim().replace(/'/g, ''));
+    assert.deepEqual(names.sort(), ['CtlNotTimeValid', 'NoError', 'NotTimeNested', 'NotTimeValid', 'OfflineRevocation', 'RevocationStatusUnknown'],
+      'only the ended three-day life and an unanswered revocation question are allowed; never Revoked, UntrustedRoot, PartialChain or NotSignatureValid');
+    const at = (re) => src.search(re);
+    assert.ok(at(/\$carried\.Import\(/) < at(/ExtraStore\.AddRange\(/) && at(/ExtraStore\.AddRange\(/) < at(/\$chain\.Build\(/)
+      && at(/\$chain\.Build\(/) < at(/\$faults = /),
+      'read, offered, built, THEN judged: offered after the build they change nothing');
   }
   // The real thing, where there is a signed program to ask about (this node).
   if (process.platform === 'win32') {
