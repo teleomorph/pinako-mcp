@@ -22,6 +22,7 @@
  * Usage:
  *   node setup/build.js             ← current platform only (default)
  *   node setup/build.js --all       ← all platforms
+ *   node setup/build.js --target node24-linux-x64  ← that one platform only
  *   node setup/build.js --no-tauri  ← skip Tauri step
  *   node setup/build.js --no-cli    ← skip CLI installer step
  *
@@ -93,7 +94,12 @@ const TARGETS_ALL = [
   'node24-linux-x64',
   'node24-linux-arm64',
 ];
-const TARGETS = buildAll ? TARGETS_ALL : TARGETS_DEFAULT;
+// --target <one of TARGETS_ALL> builds that one only (for example a Linux test build made on Windows).
+const oneTarget = argValue('--target');
+if (process.argv.includes('--target') && !TARGETS_ALL.includes(oneTarget)) {
+  console.error(`--target takes one of: ${TARGETS_ALL.join(', ')}`); process.exit(1);
+}
+const TARGETS = oneTarget ? [oneTarget] : buildAll ? TARGETS_ALL : TARGETS_DEFAULT;
 
 const EXE_SUFFIX = {
   'node24-win-x64':       'pinako-mcp-service.exe',
