@@ -473,7 +473,13 @@ function logRequest(label, req, body) {
 // port instead of colliding with (or being demoted to a forwarder of) the
 // real bridge the developer has open.
 const MCP_PORT = Number(process.env.PINAKO_MCP_PORT) || 37421;
-const STDIN_GRACE_MS = 30_000;
+// Shorten the two windows only for source tests on a private port.
+function nativeWindowMs(name) {
+  const ms = Number(process.env[name]);
+  return !process.pkg && MCP_PORT !== 37421 && ms > 0 && ms < 30_000 ? ms : 30_000;
+}
+const STDIN_GRACE_MS = nativeWindowMs('PINAKO_TEST_NATIVE_GRACE_MS');
+const NATIVE_DRAIN_MS = nativeWindowMs('PINAKO_TEST_NATIVE_DRAIN_MS');
 
 // Per-tier note content character limits. Mirrors NOTE_CHAR_LIMITS in
 // Pinako/pinako.js (~line 3673). Phase 3 Slice B: enforced at the MCP write
@@ -650,7 +656,7 @@ const cachedData = new Map();
 // migration); see Pinako/auto-organize-{engine,orchestrator,storage}.js.
 
 let extensionConnected = false;
-let shutdownTimer = null;
+let nativeDraining = false;
 let forwardToExisting = null; // set on EADDRINUSE — forward data to old instance then exit
 
 // 2026-05-11: forwarderToken binds an SSE /edits subscription to the
@@ -923,7 +929,7 @@ function nmWrite(obj) {
   // a host extension's periodic queries gluing onto a notification line).
   // Report unwritable, same as a broken NM stdout.
   if (BRIDGE_URL) return false;
-  if (_nmStdoutBroken) return false;
+  if (_stdinEnded || _nmStdoutBroken) return false;
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
   const header = Buffer.alloc(4);
   header.writeUInt32LE(body.length, 0);
@@ -1231,10 +1237,6 @@ function handleNmMessage(msg) {
       _ensureSseConnection();
       return;
     }
-    if (shutdownTimer) {
-      clearTimeout(shutdownTimer);
-      shutdownTimer = null;
-    }
     extensionConnected = true;
     // 2026-05-11: when the data payload OMITS `bookmarks` (e.g., a
     // pushTreeUpdate from the popup after a non-bookmark agent op),
@@ -1537,6 +1539,10 @@ if (!BRIDGE_URL && !HOOK_NAME) {
   process.stdin.on('end', () => {
     extensionConnected = false;
     _stdinEnded = true;
+    // EOF is final for THIS native pipe. Neither a peer snapshot nor a hello
+    // can reconnect it. A replacement browser starts a different process.
+    if (promoteTimer) { clearInterval(promoteTimer); promoteTimer = null; }
+    finishUnansweredEdits('local');
     _stopNmHeartbeat();   // C(ii): never write to a port the browser has closed
     // A forwarder whose browser left has nothing to deliver: give the leader
     // its channel back now, so requests for this browser fail fast (and a new
@@ -1547,12 +1553,51 @@ if (!BRIDGE_URL && !HOOK_NAME) {
       if (sseClientReq) { try { sseClientReq.destroy(); } catch (_) {} sseClientReq = null; }
     }
     log(`[${process.pid}] native port closed by the browser. Serving stale cache for ${Math.round(STDIN_GRACE_MS / 1000)}s.`);
-    shutdownTimer = setTimeout(() => {
-      log(`[${process.pid}] exiting: native port closed by the browser, grace period expired.`);
-      process.exit(0);
-    }, STDIN_GRACE_MS);
+    setTimeout(drainNativeHost, STDIN_GRACE_MS);
   });
 }
+
+function unsentEdit(requestId) {
+  return { ok: false, requestId, error: {
+    code: 'LEADER_CHANGED', message: 'The Bridge is changing connections. This edit was not sent. Try again in a few seconds.',
+  } };
+}
+
+// A lost reply cannot tell us whether the browser applied the edit.
+function finishUnansweredEdits(route) {
+  for (const [requestId, entry] of pendingEdits) {
+    if (entry.path !== route) continue;
+    clearTimeout(entry.timer);
+    pendingEdits.delete(requestId);
+    entry.resolve({ ok: false, requestId, error: {
+      code: 'EDIT_TIMEOUT', message: 'The browser did not confirm this edit. Check the current state before repeating it.',
+    } });
+  }
+}
+
+// Give work already handed to another browser a bounded chance to answer.
+// An idle MCP session or an open event stream must never keep the port.
+function drainNativeHost() {
+  nativeDraining = true;
+  log(`[${process.pid}] native grace expired. Waiting for ${pendingEdits.size} edit(s) and ${pendingRelays.size} relay(s).`);
+  const deadline = performance.now() + NATIVE_DRAIN_MS;
+  function check() {
+    if (pendingEdits.size || pendingRelays.size) {
+      if (performance.now() < deadline) { setTimeout(check, 50); return; }
+      finishUnansweredEdits('sse');
+      for (const id of new Set([...pendingRelays.values()].map(p => p.browserId))) {
+        _failPendingRelaysFor(id, 'LEADER_CHANGED');
+      }
+    }
+    // Flush replies as on a broken native pipe. Do not wait for GET streams.
+    setTimeout(() => {
+      log(`[${process.pid}] exiting: native port closed by the browser, grace period expired.`);
+      process.exit(0);
+    }, 200);
+  }
+  check();
+}
+
 
 // ─── Phase 2 Slice A: applyEdit dispatcher ────────────────────────────────────
 // Sends an applyEdit message to the locally-connected extension over NM and
@@ -1565,6 +1610,7 @@ function dispatchEdit(op, browserId) {
   // Promise. We log on entry/exit using the resolved value and the requestId
   // we generate up front.
   const requestId = randomUUID();
+  if (_stdinEnded) return Promise.resolve(unsentEdit(requestId));
   log(`dispatchEdit ${requestId.slice(0,8)} starting op=${op.type} browserId=${(browserId||'').slice(0,16)}…`);
   return new Promise((resolve) => {
     if (_nmStdoutBroken) {
@@ -1637,6 +1683,8 @@ function dispatchEditViaSse(op, browserId) {
 
 function _doSseDispatch(op, browserId) {
   const requestId = randomUUID();
+  // Recheck at the front of the per-browser queue, not just on receipt.
+  if (nativeDraining) return Promise.resolve(unsentEdit(requestId));
   log(`dispatchEditViaSse ${requestId.slice(0,8)} starting op=${op.type} browserId=${(browserId||'').slice(0,16)}…`);
   return new Promise((resolve) => {
     const forwarder = forwarders.get(browserId);
@@ -1733,6 +1781,7 @@ function _dropForwarder(browserId, reason) {
 // editApplied / editFailed reply path to wait on. So no requestId tracking on
 // the leader side beyond what's already in the payload for observability.
 function _dispatchAgentCommandViaSse(payload, browserId) {
+  if (nativeDraining) return { ok: false, reason: 'LEADER_CHANGED' };
   const forwarder = forwarders.get(browserId);
   if (!forwarder) {
     return { ok: false, reason: 'FORWARDER_NOT_CONNECTED' };
@@ -2134,7 +2183,6 @@ function _onLocalHello(msg) {
   if (forwardToExisting) {
     _announceHelloToLeader();
   } else {
-    if (shutdownTimer) { clearTimeout(shutdownTimer); shutdownTimer = null; }
     extensionConnected = true;
     _registerHello(hello, null, true);
   }
@@ -2179,7 +2227,7 @@ function _announceHelloToLeader() {
   const seq = ++_helloAnnounceSeq;
   verifyLeaderIdentity().then((ok) => {
     if (!ok) { log('Hello withheld — the process holding the port did not prove it is the Pinako bridge.'); return; }
-    if (seq !== _helloAnnounceSeq || !forwardToExisting || !_localHello) return;
+    if (_stdinEnded || seq !== _helloAnnounceSeq || !forwardToExisting || !_localHello) return;
     const secret = currentAuthToken();
     if (!secret) { log('Hello not sent: there is no access token on disk to authenticate with.'); return; }
     const body = JSON.stringify({ hello: _localHello, forwarderToken: _myForwarderToken });
@@ -2248,6 +2296,7 @@ function _postRelayReplyToLeader(msg) {
 // connection drops first. Returns true when the message was handed on.
 const RELAY_MAX_BYTES = 1_000_000;   // what a native host may send an extension
 function sendToConnection(browserId, msg, opts) {
+  if (nativeDraining) return false;
   const o = opts || {};
   if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string' || HOST_PROTOCOL_TYPES.has(msg.type)) return false;
   if (!browserId || browserId === localBrowserId) return nmWrite(msg);
@@ -5980,12 +6029,15 @@ const httpServer = http.createServer(async (req, res) => {
     const authed = requestIsAuthed(req);
     let challenge = null;
     try { challenge = new URL(req.url, 'http://127.0.0.1').searchParams.get('challenge'); } catch (_) {}
-    const body = { ok: true, extensionConnected };
+    const body = { ok: true, extensionConnected: extensionConnected && !nativeDraining };
     if (challenge) body.proof = challengeProof(challenge);
     // Browser ids/brands identify the user's machine + install; only an
     // authenticated caller gets them. Tokenless callers still get liveness,
     // which is all the "is the bridge up?" probes need.
-    if (authed) {
+    if (nativeDraining) {
+      if (authed) { body.browsers = []; body.connections = []; }
+      else body.browserCount = 0;
+    } else if (authed) {
       body.browsers = [...cachedData.values()].map(d => ({
         browserBrand: d.browserBrand,
         browserId:    d.browserId,
@@ -6171,7 +6223,6 @@ const httpServer = http.createServer(async (req, res) => {
             log(`/update from ${brand}: incoming docs=${incomingDocs} → stored docs=${docsField.length} windows=${data?.tree?.length || 0} groups=${grpLen} panel=${panelLen}`);
           } catch (_) {}
           extensionConnected = true;
-          if (shutdownTimer) { clearTimeout(shutdownTimer); shutdownTimer = null; }
           process.stderr.write(`[pinako-mcp] Cache refreshed via /update from ${brand}.\n`);
         }
         res.writeHead(200); res.end();
@@ -6248,7 +6299,6 @@ const httpServer = http.createServer(async (req, res) => {
         }
         _registerHello(hello, fwToken, false);
         extensionConnected = true;
-        if (shutdownTimer) { clearTimeout(shutdownTimer); shutdownTimer = null; }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
       } catch (e) {
@@ -6516,7 +6566,7 @@ const httpServer = http.createServer(async (req, res) => {
     req.on('end', async () => {
       try {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        const result = await executeEdit(body.op, body.browser);
+        const result = nativeDraining ? unsentEdit(randomUUID()) : await executeEdit(body.op, body.browser);
         res.writeHead(httpStatusForEditResult(result), { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
       } catch (e) {
@@ -6590,6 +6640,20 @@ const httpServer = http.createServer(async (req, res) => {
           }
         }
 
+        // Keep discovery working during handover, but don't serve a stale
+        // snapshot or accept a write. Refuse mixed batches as a whole.
+        if (nativeDraining) {
+          const batch = Array.isArray(parsed) ? parsed : [parsed];
+          if (batch.some(m => !['initialize', 'notifications/initialized', 'ping', 'tools/list'].includes(m?.method))) {
+            const replies = batch.filter(m => m?.id != null).map(m => ({
+              jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'LEADER_CHANGED: The Bridge is changing connections. Try again in a few seconds.' },
+            }));
+            if (!replies.length) { res.writeHead(202); res.end(); return; }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify(Array.isArray(parsed) ? replies : replies[0]));
+            return;
+          }
+        }
         if (sessionId && activeSessions.has(sessionId) && activeSessionProfiles.get(sessionId) === mcpProfile) {
           // Existing session — reuse its transport
           transport = activeSessions.get(sessionId);
@@ -6793,7 +6857,13 @@ function verifyLeaderIdentity() {
 }
 
 async function tryBindOrForward(initialAttempt) {
+  if (_stdinEnded) return;
   const r = await attemptListen();
+  // A forwarder may have lost its browser while listen() was in flight.
+  if (_stdinEnded) {
+    if (r.ok) httpServer.close();
+    return;
+  }
   if (r.ok) {
     if (!initialAttempt) {
       log(`Forwarder promoted to leader; bound port ${MCP_PORT}.`);
@@ -6818,6 +6888,7 @@ async function tryBindOrForward(initialAttempt) {
         // port-holder. The check is cached after the first success, so this
         // costs one extra loopback request per outage, not per update.
         verifyLeaderIdentity().then((ok) => {
+          if (_stdinEnded || !forwardToExisting) return;
           if (!ok) {
             process.stderr.write(`[pinako-mcp] Relay withheld: the process on port ${MCP_PORT} did not prove it is the Pinako bridge.\n`);
             return;

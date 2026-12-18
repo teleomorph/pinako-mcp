@@ -13,11 +13,13 @@
  *      answers 404 (the spec's "initialize again");
  *   2. a session whose GET push stream is open is never closed;
  *   3. past the idle cap, the oldest idle session is closed first.
+ * Native disconnects are separate. An open client cannot keep a closed
+ * browser’s host alive, even when another browser continues forwarding.
  */
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
+import { scratchBridge, checkNativeShutdown, until } from './helpers/native-shutdown.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -31,35 +33,28 @@ function check(label, actual, expected) {
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-async function startHost(port, env) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinako-idle-'));
+async function startHost(overrides) {
+  const { dir: dataDir, env, base, url } = await scratchBridge();
   const child = spawn(process.execPath, [HOST_JS], {
-    env: {
-      ...process.env,
-      PINAKO_MCP_PORT: String(port),
-      APPDATA: dataDir, LOCALAPPDATA: dataDir, HOME: dataDir, USERPROFILE: dataDir,
-      ...env,
-    },
+    env: { ...env, ...overrides }, windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],   // stdin stays OPEN: closing it shuts the host down
   });
   child.stdout.on('data', () => {});
-  child.stderr.on('data', () => {});
-  const base = `http://127.0.0.1:${port}`;
-  let up = false;
-  for (let i = 0; i < 80 && !up; i++) {
-    await sleep(100);
-    try { up = (await fetch(`${base}/health`)).ok; } catch (_) {}
-  }
-  if (!up) throw new Error(`host.js never came up on ${port}`);
-  const token = fs.readFileSync(path.join(dataDir, 'Pinako', 'mcp-auth-token'), 'utf8').trim();
-  const url = `${base}/mcp?token=${token}`;
+  let log = '';
+  child.stderr.on('data', data => { log += data; });
   const stop = async () => {
     child.stdin.end();
     child.kill();
     await sleep(200);
     try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch (_) {}
   };
-  return { url, stop };
+  try {
+    await until(() => log.includes('Listening on ' + base), 'test host listening on ' + base);
+    return { url, stop };
+  } catch (err) {
+    await stop();
+    throw err;
+  }
 }
 
 const HEADERS = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
@@ -89,7 +84,7 @@ async function listTools(url, sid) {
 async function main() {
   // ── 1 + 2: the idle time closes a quiet session, never one with a push stream ──
   console.log('\n  A quiet session is closed; one holding its push stream is not');
-  const h1 = await startHost(37812, { PINAKO_MCP_SESSION_IDLE_MS: '400' });
+  const h1 = await startHost({ PINAKO_MCP_SESSION_IDLE_MS: '400' });
   const streams = [];
   try {
     const quiet = await openSession(h1.url);
@@ -118,7 +113,7 @@ async function main() {
 
   // ── 3: the idle cap closes the oldest idle session first ──
   console.log('\n  Past the idle cap the oldest idle session goes first');
-  const h2 = await startHost(37813, { PINAKO_MCP_SESSION_IDLE_MAX: '3' });
+  const h2 = await startHost({ PINAKO_MCP_SESSION_IDLE_MAX: '3' });
   try {
     const ids = [];
     for (let i = 0; i < 4; i++) { ids.push(await openSession(h2.url)); await sleep(20); }
@@ -133,6 +128,7 @@ async function main() {
     await h2.stop();
   }
 
+  await checkNativeShutdown(HOST_JS, openSession, check);
   console.log(`\n  ${passed} passed, ${failed} failed\n`);
   process.exit(failed === 0 ? 0 : 1);
 }
