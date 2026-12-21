@@ -343,11 +343,9 @@ try {
   n.send({ type: 'bridgeUpdateApply' });
   const cannot = await n.waitFor((m) => m.type === 'bridgeUpdate', 4000, at);
   check('asked anyway, it says it cannot', !!cannot && cannot.can === false && cannot.state === 'none', cannot);
-  // Without an updater, the host may not have needed its data folder yet.
-  let files = [];
-  try { files = fs.readdirSync(path.join(n.dir, 'Pinako')); }
-  catch (err) { if (err.code !== 'ENOENT') throw err; }
-  check('and touches nothing', fs.readFileSync(n.target).equals(OLD) && !files.some((f) => f.startsWith('bridge-update')));
+  // The host may not need its data folder. Check the whole scratch profile on every platform.
+  const files = fs.readdirSync(n.dir, { recursive: true });
+  check('and touches nothing', fs.readFileSync(n.target).equals(OLD) && !files.some((f) => path.basename(f).startsWith('bridge-update')));
   await n.stop();
 
   // ── 7. --diag names the version and the trust ─────────────────────────────
