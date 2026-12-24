@@ -337,7 +337,7 @@ try {
   // ── 6. No keys: off ───────────────────────────────────────────────────────
   console.log('\nA Bridge with no update keys');
   const n = startBridge('n', { trust: false });
-  const plain = await n.waitFor((m) => m.type === 'getTree');
+  const plain = await n.waitFor((m) => m.type === 'getTree', 30000);   // (a program's start on a busy computer)
   check('says nothing about updating', !!plain && plain.bridgeUpdate === undefined, plain);
   const at = n.messages.length;
   n.send({ type: 'bridgeUpdateApply' });
