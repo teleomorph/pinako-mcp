@@ -36,8 +36,10 @@ const server = http.createServer((req, res) => {
   }
   if (req.url.startsWith('/dl/')) {
     srv.hits.dl++;
-    // The client hung up before the answer was complete.
-    res.on('close', () => { if (!res.writableFinished) srv.closedEarly++; });
+    // The client hung up before the answer was complete. Counted for its own case only: on a
+    // busy computer the hang-up of an earlier case can arrive after the next one has begun.
+    const mine = srv.hits;
+    res.on('close', () => { if (!res.writableFinished && srv.hits === mine) srv.closedEarly++; });
     if (srv.slow) {
       // The first part now, the rest never: a download that is still under way.
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': srv.body.length });
