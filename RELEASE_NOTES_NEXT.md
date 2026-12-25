@@ -1,6 +1,5 @@
 ## What's new
 
-- **The AI Bridge now keeps itself up to date.** When a new version comes out, the Bridge downloads it, checks that it really comes from Pinako, and switches over the next time nothing is using it. Your settings and your connected AI apps stay as they are. You can turn this off in Pinako's AI Settings; then Pinako tells you when an update is ready and waits for you.
-- **Safer Windows installer.** The installer now loads Windows' own files only from the Windows folder, so a file someone left in your Downloads folder cannot ride along.
+- **Closes properly with your browser.** Fixed an issue that could leave the AI Bridge running after a browser closed and cause it to report outdated tab information.
 
-This is the last time you need to download the Bridge by hand. Download the file for your computer below and run it. Pinako reconnects by itself in about a minute.
+If you have version 1.4.0 with automatic updates on, the Bridge updates itself. Otherwise, download the file for your computer below and run it. Pinako reconnects by itself in about a minute.
