@@ -11,7 +11,13 @@ on:
     paths:
       - 'update/**'
       - 'host.js'
+      - 'service-entry.cjs'
       - 'setup/build.js'
+      - 'setup/build-targets.js'
+      - 'setup/linux-installer.js'
+      - 'setup/setup-copy.cjs'
+      - 'setup/main.js'
+      - 'tests/packaged-linux-setup.mjs'
       - 'setup/update-release.js'
       - 'setup/replace-binary.js'
       - 'tests/live-update/**'
@@ -57,3 +63,53 @@ jobs:
           name: live-self-update-${{ matrix.platform }}
           path: ${{ runner.temp }}/live/results-*.json
           if-no-files-found: warn
+          retention-days: 1
+
+  installer:
+    name: Packaged Linux installer (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - name: Package the normal service and installer
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(node -p process.arch)" = "$ARCH"
+          node setup/build.js --target "node24-linux-$ARCH" --no-tauri
+      - name: Run the installer offline with a disposable home
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          work=$(mktemp -d /tmp/bridge-check-XXXXXXXXXX)
+          cp tests/packaged-linux-setup.mjs "$work/test.mjs"
+          cp "dist/pinako-ai-bridge-cli-linux-$ARCH" "$work/setup"
+          cp "dist/pinako-mcp-service-linux-$ARCH" "$work/service"
+          cp "$(command -v node)" "$work/node"
+          chmod 755 "$work" "$work/node"
+          chmod 644 "$work/test.mjs" "$work/setup" "$work/service"
+          cd "$work"
+          sudo unshare --net --mount --propagation private /bin/sh -eu -c '
+            ip link set lo up
+            mount -t tmpfs -o noexec,nosuid,nodev,mode=1777,size=64m tmpfs /dev/shm
+            home=$(mktemp -d /tmp/bridge-home-XXXXXXXXXX)
+            chown nobody "$home"
+            exec setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs \
+              env -i HOME="$home" PATH=/usr/bin:/bin ./node test.mjs setup service
+          '
