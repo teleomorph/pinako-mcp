@@ -12,7 +12,8 @@
 //! `rustc --test src/replace.rs` runs the tests without building Tauri.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -89,29 +90,50 @@ fn delete_stale_new(path: &Path) {
     }
 }
 
+fn write_new_file(
+    fresh: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    verify: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // If creation fails (including a name collision), this run owns no file.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(fresh)?;
+    let written = (|| -> io::Result<()> {
+        write(&mut file)?;
+        file.flush()?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(fresh, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    let result = written.and_then(|_| verify(fresh));
+    if result.is_err() { let _ = std::fs::remove_file(fresh); }
+    result
+}
+
 /// Write `bytes` at `path`. On any error the file that was there is still there.
 pub fn replace_binary(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    replace_with_writer(path, |file| file.write_all(bytes), |_| Ok(()))
+}
+
+/// Stream the new program into its own sibling file and verify it before a swap.
+/// Both raw and compressed payloads use the same recovery and rename logic.
+pub fn replace_with_writer(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    verify: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), String> {
     recover(path);
     delete_stale_new(path);
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     // Its own name each time, and never one that exists: two installers open at
     // once must not write into the same file.
     let fresh = sibling(path, &format!(".new-{}{stamp}", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&fresh)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&fresh);
-        return Err(format!("could not write the new file: {e}"));
-    }
+    write_new_file(&fresh, write, verify)
+        .map_err(|e| format!("could not write the new file: {e}"))?;
 
     let aside = sibling(path, &format!(".old-{stamp}"));
     let had_old = path.exists();
@@ -384,6 +406,33 @@ mod tests {
         let p = folder("fails").join("gone").join("svc.exe");
         assert!(replace_binary(&p, b"new").is_err());
         assert!(!p.exists());
+    }
+
+    #[test]
+    fn a_preexisting_temporary_name_is_kept() {
+        let fresh = folder("collision").join("svc.exe.new-123");
+        std::fs::write(&fresh, b"another installer").unwrap();
+        let result = write_new_file(&fresh, |f| f.write_all(b"ours"), |_| Ok(()));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"another installer");
+    }
+
+    #[test]
+    fn a_partial_write_or_verification_error_keeps_the_previous_program() {
+        let p = folder("partial").join("svc.exe");
+        std::fs::write(&p, b"old").unwrap();
+        let fail = || io::Error::other("simulated disk failure");
+        assert!(replace_with_writer(&p, |f| {
+            f.write_all(b"partial")?;
+            Err(fail())
+        }, |_| panic!("a failed write must not reach verification")).is_err());
+        assert!(replace_with_writer(&p, |f| f.write_all(b"new"), |fresh| {
+            assert_eq!(std::fs::read(fresh)?, b"new");
+            Err(fail())
+        }).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"old");
+        assert!(numbered(&p, ".new-").is_empty());
+        assert!(old_copies(&p).is_empty());
     }
 
     #[cfg(windows)]

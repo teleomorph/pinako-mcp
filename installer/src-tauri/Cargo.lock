@@ -2279,10 +2279,12 @@ checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
 name = "pinako-installer"
 version = "1.4.1"
 dependencies = [
+ "brotli-decompressor",
  "dirs 5.0.1",
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "winreg 0.52.0",

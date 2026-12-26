@@ -12,7 +12,7 @@
  *
  * Outputs (in dist/):
  *   pinako-mcp-service[.exe]        ← host.js (MCP service / Chrome NM host)
- *   pinako-ai-bridge-setup-*        ← CLI installer (embeds service binary)
+ *   pinako-ai-bridge-cli-linux-*    ← Linux installer
  *   pinako-ai-bridge-setup.exe      ← Tauri GUI installer (Windows)
  *
  * Prerequisites for Stage 3:
@@ -20,7 +20,8 @@
  *   - Run `npm install` inside installer/ once to get @tauri-apps/cli
  *
  * Usage:
- *   node setup/build.js             ← current platform only (default)
+ *   node setup/build.js             ← Windows x64 (default)
+ *   node setup/build.js --native-target ← current OS and processor
  *   node setup/build.js --all       ← all platforms
  *   node setup/build.js --target node24-linux-x64  ← that one platform only
  *   node setup/build.js --no-tauri  ← skip Tauri step
@@ -48,6 +49,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PRODUCTION_TRUST, readTestTrust } from '../update/trust.js';
 import { findSigningTools, signAndCheck } from './sign-windows.js';
+import { serviceNames, cliNames, selectTargets, runBuildTargets, obsoleteInstallers, installerUploads } from './build-targets.js';
+import { invalidatePayload, makePayload } from './installer-payload.js';
 import { assertSystem32Only } from './pe-load-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -72,10 +75,6 @@ const DIST      = path.join(ROOT, testTrustFile ? 'dist-test' : 'dist');
 const STAGED    = path.join(DIST, '_staged');
 const INSTALLER = path.join(ROOT, 'installer');
 
-const buildAll        = process.argv.includes('--all');
-const skipTauri       = process.argv.includes('--no-tauri') || !!testTrustFile;
-const skipCliInstaller = process.argv.includes('--no-cli') || !!testTrustFile;
-
 // The Windows signers this build trusts. Not empty = its Windows files are
 // signed (see the top of this file).
 const noSign = process.argv.includes('--no-sign');
@@ -86,36 +85,10 @@ function buildSigners() {
 }
 
 // Node 24 LTS via @yao-pkg/pkg (vercel/pkg is archived and capped at node18).
-const TARGETS_DEFAULT = ['node24-win-x64'];
-const TARGETS_ALL = [
-  'node24-win-x64',
-  'node24-macos-x64',
-  'node24-macos-arm64',
-  'node24-linux-x64',
-  'node24-linux-arm64',
-];
-// --target <one of TARGETS_ALL> builds that one only (for example a Linux test build made on Windows).
-const oneTarget = argValue('--target');
-if (process.argv.includes('--target') && !TARGETS_ALL.includes(oneTarget)) {
-  console.error(`--target takes one of: ${TARGETS_ALL.join(', ')}`); process.exit(1);
-}
-const TARGETS = oneTarget ? [oneTarget] : buildAll ? TARGETS_ALL : TARGETS_DEFAULT;
-
-const EXE_SUFFIX = {
-  'node24-win-x64':       'pinako-mcp-service.exe',
-  'node24-macos-x64':     'pinako-mcp-service-mac-x64',
-  'node24-macos-arm64':   'pinako-mcp-service-mac-arm64',
-  'node24-linux-x64':     'pinako-mcp-service-linux-x64',
-  'node24-linux-arm64':   'pinako-mcp-service-linux-arm64',
-};
-
-const CLI_INSTALLER_SUFFIX = {
-  'node24-win-x64':       'pinako-ai-bridge-cli-win-x64.exe',
-  'node24-macos-x64':     'pinako-ai-bridge-cli-mac-x64',
-  'node24-macos-arm64':   'pinako-ai-bridge-cli-mac-arm64',
-  'node24-linux-x64':     'pinako-ai-bridge-cli-linux-x64',
-  'node24-linux-arm64':   'pinako-ai-bridge-cli-linux-arm64',
-};
+const args = process.argv.slice(2);
+const platform = { win32: 'win', linux: 'linux', darwin: 'macos' }[process.platform];
+const native = 'node24-' + platform + '-' + process.arch;
+const TARGETS = selectTargets(args, native);
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -261,6 +234,12 @@ async function build() {
 
   fs.mkdirSync(DIST,   { recursive: true });
   fs.mkdirSync(STAGED, { recursive: true });
+  const service = path.join(DIST, serviceNames['node24-win-x64']);
+  invalidatePayload(service);
+  const made = [];
+  for (const name of obsoleteInstallers(fs.readdirSync(DIST))) {
+    console.log('  Ignoring old installer: ' + name);
+  }
 
   // ── Windows code signing: decided before the long stages, so that a missing
   //    tool or settings file stops the build now and not ten minutes in ──────
@@ -295,88 +274,68 @@ async function build() {
   console.log(`  \x1b[32m✓\x1b[0m  host.js → _staged/host.cjs`);
 
   // ── Stage 2: wrap with pkg (once per target) ──────────────────────────────
-  for (const target of TARGETS) {
+  async function packageService(target) {
     step(`Stage 2: packaging service for ${target}...`);
-    const name = EXE_SUFFIX[target];
+    const name = serviceNames[target];
     const out  = path.join(DIST, name);
     pkgWrap(serviceBundle, target, out);
     // Signed HERE, before anything reads it: the CLI installer (stage 2b) and
     // the GUI installer (stage 3) embed this file, and the release list
     // (setup/update-release.js sign) takes its size and SHA-256 from it.
     if (isWinTarget(target)) await signWindowsFile(out);
+    made.push(name);
     console.log(`  \x1b[32m✓\x1b[0m  ${path.relative(ROOT, out)}  (${fileSizeMb(out)} MB)`);
   }
 
-  // ── Stage 2b: CLI installer executables ───────────────────────────────────
-  // The CLI installer (setup/main.js) embeds the service binary as base64
-  // and is itself bundled into a standalone executable via esbuild + pkg.
-  if (skipCliInstaller) {
-    console.log('\n  \x1b[33m⚠\x1b[0m  --no-cli: skipping CLI installer build.');
-  } else {
-    for (const target of TARGETS) {
-      const serviceName = EXE_SUFFIX[target];
-      const serviceBinaryPath = path.join(DIST, serviceName);
-      if (!fs.existsSync(serviceBinaryPath)) {
-        console.log(`\n  \x1b[33m⚠\x1b[0m  Skipping CLI installer for ${target} (service binary not found)`);
-        continue;
-      }
-
-      step(`Stage 2b: building CLI installer for ${target}...`);
-
-      // Generate _service-embedded.js with the platform-correct service binary
-      const serviceBase64 = fs.readFileSync(serviceBinaryPath).toString('base64');
-      const embeddedJs = `export const serviceExeBase64 = '${serviceBase64}';\n`;
-      fs.writeFileSync(path.join(__dirname, '_service-embedded.js'), embeddedJs, 'utf8');
-
-      // Bundle setup/main.js with esbuild
-      const cliBundle = path.join(STAGED, 'cli-installer.cjs');
+  async function packageCli(target) {
+    step('Stage 2b: building CLI installer for ' + target + '...');
+    const binary = fs.readFileSync(path.join(DIST, serviceNames[target]));
+    const generated = path.join(__dirname, '_service-embedded.js');
+    const cliBundle = path.join(STAGED, 'cli-installer.cjs');
+    const cliOut = path.join(DIST, cliNames[target]);
+    try {
+      fs.writeFileSync(generated, "export const serviceExeBase64 = '" + binary.toString('base64') + "';\n");
       esbuildBundle('setup/main.js', cliBundle);
-
-      // Wrap with pkg
-      const cliSuffix = CLI_INSTALLER_SUFFIX[target];
-      const cliOut = path.join(DIST, cliSuffix);
       pkgWrap(cliBundle, target, cliOut);
-      if (isWinTarget(target)) await signWindowsFile(cliOut);
-      console.log(`  \x1b[32m✓\x1b[0m  dist/${cliSuffix}  (${fileSizeMb(cliOut)} MB)`);
+      made.push(cliNames[target]);
+    } finally {
+      fs.rmSync(generated, { force: true });
     }
-    // Clean up generated file
-    try { fs.unlinkSync(path.join(__dirname, '_service-embedded.js')); } catch {}
   }
 
-  fs.rmSync(STAGED, { recursive: true, force: true });
-
-  // ── Stage 3: Tauri GUI installer ──────────────────────────────────────────
-  if (skipTauri) {
-    console.log('\n  \x1b[33m⚠\x1b[0m  --no-tauri: skipping Tauri installer build.');
-  } else {
-    // Tauri can only compile for the current platform
-    const hasPlatformTarget =
-      (process.platform === 'win32'  && TARGETS.some(t => t.includes('win'))) ||
-      (process.platform === 'linux'  && TARGETS.some(t => t.includes('linux'))) ||
-      (process.platform === 'darwin' && TARGETS.some(t => t.includes('macos')));
-
-    if (!hasPlatformTarget) {
-      console.log('\n  \x1b[33m⚠\x1b[0m  Tauri step skipped (no matching target for current platform).');
-    } else {
-      copyWordmark();
-      const setupOut = buildTauriInstaller();
-      if (process.platform === 'win32') await signWindowsFile(setupOut);
+  async function packageGui(target) {
+    copyWordmark();
+    if (isWinTarget(target)) {
+      step('Checking Windows installer payload...');
+      makePayload(service);
     }
+    const out = buildTauriInstaller();
+    if (isWinTarget(target)) {
+      await signWindowsFile(out);
+      assertSystem32Only(fs.readFileSync(out), path.basename(out));
+    }
+    made.push(path.basename(out));
+  }
+
+  try {
+    await runBuildTargets(args, native, {
+      service: packageService, cli: packageCli, gui: packageGui,
+      skip: reason => console.log('  Skipping: ' + reason),
+    });
+  } catch (err) {
+    invalidatePayload(service);
+    throw err;
+  } finally {
+    fs.rmSync(STAGED, { recursive: true, force: true });
   }
 
   step('Done');
-  console.log('');
-  console.log('  Next steps:');
-  console.log('  1. Test on a clean machine:');
-  console.log('       Windows: run dist/pinako-ai-bridge-setup.exe');
-  console.log('       Linux:   chmod +x dist/pinako-ai-bridge-cli-linux-x64 && ./dist/pinako-ai-bridge-cli-linux-x64');
-  console.log(signTools
-    ? '  2. The Windows files are signed. Mac and Linux files are not.'
-    : (mustSign
-      ? '  2. \x1b[31mTHE WINDOWS FILES ARE NOT SIGNED (--no-sign). Do not publish this build.\x1b[0m'
-      : '  2. Sign executables before distributing'));
-  console.log('  3. Upload to pinako.pro/downloads/');
-  console.log('');
+  console.log('  Files made this run: ' + made.join(', '));
+  if (testTrustFile || noSign) {
+    console.log('  Test or unsigned build. Do not publish.');
+    return;
+  }
+  console.log('  Installers for release: ' + installerUploads(made).join(', '));
 }
 
 build().catch(e => {

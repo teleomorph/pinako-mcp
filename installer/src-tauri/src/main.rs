@@ -2,11 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod connections;
+#[cfg(windows)]
+mod payload;
 mod replace;
 
 use connections::{inspect, is_our_entry, toml_header, toml_inline_entry, toml_inline_map, toml_string_lines, with_key, Inspected, Status, Target, LEGACY_SERVER_KEYS, SERVER_KEY};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 const MCP_BASE_URL: &str = "http://127.0.0.1:37421/mcp";
@@ -93,18 +96,28 @@ const READ_ONLY_TOOLS: &[&str] = &[
 // Format: 32 lowercase letters, e.g. "abcdefghijklmnopqrstuvwxyzabcdef"
 const PROD_EXT_ID: Option<&str> = Some("clakbccnkfpmpfooiiffomhknnfcodgd");
 
-// The MCP service binary is embedded at compile time.
-// build.js runs esbuild+pkg first, so the binary exists before cargo runs.
-// `static` (not `const`): the payload is ~90 MB and a `const`'s value may be
-// re-materialized during codegen — at opt-level 3 that exhausts LLVM memory.
+// build.js packages the service for the native GUI target before cargo runs.
+// Windows embeds the compressed signed service and its matching metadata.
+// Other platforms embed the original service.
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+compile_error!("The Windows GUI installer requires a Windows x64 target");
 #[cfg(target_os = "windows")]
-static SERVICE_BINARY: &[u8] = include_bytes!("../../../dist/pinako-mcp-service.exe");
+static SERVICE_COMPRESSED: &[u8] = include_bytes!("../../../dist/pinako-mcp-service.exe.br");
+#[cfg(target_os = "windows")]
+static SERVICE_METADATA: &[u8] = include_bytes!("../../../dist/pinako-mcp-service.exe.br.json");
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static SERVICE_BINARY: &[u8] = include_bytes!("../../../dist/pinako-mcp-service-linux-x64");
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+static SERVICE_BINARY: &[u8] = include_bytes!("../../../dist/pinako-mcp-service-linux-arm64");
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+static SERVICE_BINARY: &[u8] = include_bytes!("../../../dist/pinako-mcp-service-mac-x64");
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 static SERVICE_BINARY: &[u8] = include_bytes!("../../../dist/pinako-mcp-service-mac-arm64");
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+compile_error!("The GUI installer has no service payload for this processor");
 
 // ── Platform paths ────────────────────────────────────────────────────────────
 
@@ -579,11 +592,66 @@ struct InstallError {
     had_previous: bool,
 }
 
+// The worker owns this guard for as long as it might change the installation.
+// A close request and the beginning of work compete in the same atomic state,
+// so neither can slip through while the other has won.
+const IDLE: u8 = 0;
+const WORKING: u8 = 1;
+const CLOSING: u8 = 2;
+
+struct InstallerActivity {
+    state: AtomicU8,
+}
+struct ActivityGuard<'a>(&'a InstallerActivity);
+
+impl InstallerActivity {
+    const fn new() -> Self { Self { state: AtomicU8::new(IDLE) } }
+
+    fn begin(&self) -> Option<ActivityGuard<'_>> {
+        self.state.compare_exchange(IDLE, WORKING, Ordering::AcqRel, Ordering::Acquire)
+            .ok().map(|_| ActivityGuard(self))
+    }
+
+    fn request_close(&self) -> bool {
+        matches!(self.state.compare_exchange(IDLE, CLOSING, Ordering::AcqRel, Ordering::Acquire), Ok(_) | Err(CLOSING))
+    }
+}
+
+impl Drop for ActivityGuard<'_> {
+    fn drop(&mut self) { self.0.state.store(IDLE, Ordering::Release); }
+}
+
+static ACTIVITY: InstallerActivity = InstallerActivity::new();
+
+// The atomic state covers this window. A second copy of the installer can
+// run in another process. Windows releases this exclusive handle on exit,
+// including an abrupt exit. An existing lock file alone never blocks setup.
+#[cfg(windows)]
+fn installer_lock(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .share_mode(0).open(dir.join(".installer.lock"))
+}
+
 /// Run the full installation: an update refreshes the apps already connected,
 /// a first install connects the ones the user selected.
 /// Returns a log of result lines for display in the wizard.
 #[tauri::command]
-fn install(update: bool, selected_ids: Vec<String>) -> Result<Vec<String>, InstallError> {
+async fn install(update: bool, selected_ids: Vec<String>) -> Result<Vec<String>, InstallError> {
+    let guard = ACTIVITY.begin().ok_or_else(|| InstallError {
+        message: "An installation is already in progress.".into(),
+        had_previous: replace::has_program(&pinako_dir().join(service_binary_name())),
+    })?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        install_blocking(update, selected_ids)
+    }).await.map_err(|e| InstallError {
+        message: format!("Installation failed: {e}"),
+        had_previous: replace::has_program(&pinako_dir().join(service_binary_name())),
+    })?
+}
+
+fn install_blocking(update: bool, selected_ids: Vec<String>) -> Result<Vec<String>, InstallError> {
     let mut log = Vec::<String>::new();
     let pd = pinako_dir();
 
@@ -594,10 +662,20 @@ fn install(update: bool, selected_ids: Vec<String>) -> Result<Vec<String>, Insta
             had_previous: false,
         })?;
 
+    #[cfg(windows)]
+    let _lock = installer_lock(&pd).map_err(|e| InstallError {
+        message: format!("Could not start installation: {e}"),
+        had_previous: replace::has_program(&pd.join(service_binary_name())),
+    })?;
+
     // 2. Put the new service in place, THEN stop the old one (replace.rs).
     let svc_name = service_binary_name();
     let service_path = pd.join(svc_name);
-    replace::replace_binary(&service_path, SERVICE_BINARY).map_err(|e| InstallError {
+    #[cfg(windows)]
+    let replacement = payload::replace_compressed(&service_path, SERVICE_COMPRESSED, SERVICE_METADATA);
+    #[cfg(not(windows))]
+    let replacement = replace::replace_binary(&service_path, SERVICE_BINARY);
+    replacement.map_err(|e| InstallError {
         message: format!("Failed to install {svc_name}: {e}"),
         had_previous: service_path.exists(),
     })?;
@@ -627,6 +705,9 @@ fn install(update: bool, selected_ids: Vec<String>) -> Result<Vec<String>, Insta
 /// "Connect more apps", after an update: only what the user picked.
 #[tauri::command]
 fn connect(selected_ids: Vec<String>) -> Vec<String> {
+    let Some(_guard) = ACTIVITY.begin() else {
+        return vec!["⚠  An installation is already in progress.".into()];
+    };
     let mut log = Vec::new();
     if mcp_url_is_tokenless(&mcp_url_get()) {
         // Without the key the apps would look connected and get nothing.
@@ -720,7 +801,9 @@ fn open_url(url: String) -> Result<(), String> {
 /// Close the installer window.
 #[tauri::command]
 fn quit() {
-    std::process::exit(0);
+    if ACTIVITY.request_close() {
+        std::process::exit(0);
+    }
 }
 
 /// The URL a user must paste to hand-configure an app the installer didn't
@@ -1421,6 +1504,11 @@ fn main() {
     }
 
     tauri::Builder::default()
+        .on_window_event(|_, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !ACTIVITY.request_close() { api.prevent_close(); }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             detect_clients,
             install,
@@ -1431,6 +1519,44 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Pinako installer");
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn independent_installers_cannot_overlap_and_a_closed_handle_is_reusable() {
+        let dir = std::env::temp_dir().join(format!("pinako-lock-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let first = installer_lock(&dir).unwrap();
+        assert!(installer_lock(&dir).is_err());
+        drop(first);
+        drop(installer_lock(&dir).unwrap());
+        std::fs::remove_file(dir.join(".installer.lock")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn work_excludes_duplicate_work_and_closing_until_done() {
+        let activity = InstallerActivity::new();
+        let guard = activity.begin().unwrap();
+        assert!(activity.begin().is_none());
+        assert!(!activity.request_close());
+        drop(guard);
+        assert!(activity.begin().is_some());
+        assert!(activity.request_close());
+        assert!(activity.begin().is_none());
+    }
+
+    #[test]
+    fn a_close_request_wins_over_work_that_has_not_started() {
+        let activity = InstallerActivity::new();
+        assert!(activity.request_close());
+        assert!(activity.begin().is_none());
+        assert!(activity.request_close());
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]
