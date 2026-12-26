@@ -704,8 +704,22 @@ fn install_blocking(update: bool, selected_ids: Vec<String>) -> Result<Vec<Strin
 
 /// "Connect more apps", after an update: only what the user picked.
 #[tauri::command]
-fn connect(selected_ids: Vec<String>) -> Vec<String> {
-    let Some(_guard) = ACTIVITY.begin() else {
+async fn connect(selected_ids: Vec<String>) -> Vec<String> {
+    let Some(guard) = ACTIVITY.begin() else {
+        return vec!["⚠  An installation is already in progress.".into()];
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        connect_blocking(&selected_ids)
+    }).await.unwrap_or_else(|e| vec![format!("⚠  Could not connect apps: {e}")])
+}
+
+fn connect_blocking(selected_ids: &[String]) -> Vec<String> {
+    // Connect writes the same client files as Install, including when the
+    // commands came from two different wizard processes.
+    let pd = pinako_dir();
+    #[cfg(windows)]
+    let Ok(_lock) = installer_lock(&pd) else {
         return vec!["⚠  An installation is already in progress.".into()];
     };
     let mut log = Vec::new();
@@ -713,7 +727,7 @@ fn connect(selected_ids: Vec<String>) -> Vec<String> {
         // Without the key the apps would look connected and get nothing.
         return vec!["⚠  No apps were connected: the access key could not be read.".into()];
     }
-    connect_clients(&selected_ids, &mut log, &pinako_dir().join(service_binary_name()));
+    connect_clients(selected_ids, &mut log, &pd.join(service_binary_name()));
     log
 }
 
@@ -1536,6 +1550,30 @@ mod activity_tests {
         drop(installer_lock(&dir).unwrap());
         std::fs::remove_file(dir.join(".installer.lock")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    // Use a fresh process: no real profile or service can be read even if
+    // the lock check regresses and the command reaches its token lookup.
+    #[cfg(windows)]
+    #[test]
+    fn another_installer_also_blocks_connect_more_apps() {
+        const CHILD: &str = "PINAKO_CONNECT_LOCK_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let _held = installer_lock(&pinako_dir()).unwrap();
+            let messages = tauri::async_runtime::block_on(connect(Vec::new()));
+            assert!(messages[0].contains("already in progress"), "{messages:?}");
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("pinako-connect-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(home.join("Pinako")).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["activity_tests::another_installer_also_blocks_connect_more_apps", "--exact"])
+            .env(CHILD, "1").env("APPDATA", &home).env("LOCALAPPDATA", &home)
+            .env("USERPROFILE", &home).env("HOME", &home)
+            .status().unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+        assert!(status.success());
     }
 
     #[test]
