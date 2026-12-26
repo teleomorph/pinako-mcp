@@ -1,6 +1,6 @@
 {
   "name": "pinako-mcp",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "MCP server bridge for Pinako browser extension",
   "type": "module",
   "scripts": {
