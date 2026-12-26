@@ -35,3 +35,19 @@ assert.deepEqual(obsoleteInstallers(seeded), old);
 assert.deepEqual(installerUploads(seeded), published);
 assert.deepEqual(installerUploads(old), []);
 console.log('installer-build: default, all, skips, test trust, native and 25 OS/CPU pairs passed');
+
+const { windowsBuildPaths } = await import('../setup/windows-build-paths.js');
+const root = 'D:\\build with spaces\\bridge';
+const home = 'D:\\test home';
+const config = windowsBuildPaths(root, { CARGO_HOME: 'D:\\rust cache', RUSTFLAGS: '-C debuginfo=0' }, home);
+const flags = config.env.CARGO_ENCODED_RUSTFLAGS.split('\x1f');
+assert.deepEqual(flags.slice(0, 2), ['-C', 'debuginfo=0']);
+assert(flags.includes('--remap-path-prefix=' + root + '=bridge'));
+assert(flags.includes('--remap-path-prefix=D:\\rust cache=cargo'));
+for (const p of [home, root, 'D:/rust cache/registry/src', 'D:\\rust cache\\registry\\src']) {
+  for (const encoding of ['utf8', 'utf16le']) assert.throws(() => config.check(Buffer.from(p, encoding)), /local build path/);
+}
+config.check(Buffer.from('cargo/registry/src'));
+const encoded = windowsBuildPaths(root, { CARGO_ENCODED_RUSTFLAGS: '-C\x1flink-arg=example value' }, home);
+assert(encoded.env.CARGO_ENCODED_RUSTFLAGS.startsWith('-C\x1flink-arg=example value\x1f'));
+console.log('installer-build: Rust paths remapped, inherited flags and spaces preserved');

@@ -52,6 +52,7 @@ import { findSigningTools, signAndCheck } from './sign-windows.js';
 import { serviceNames, cliNames, selectTargets, runBuildTargets, obsoleteInstallers, installerUploads } from './build-targets.js';
 import { writeLinuxInstaller } from './linux-installer.js';
 import { invalidatePayload, makePayload } from './installer-payload.js';
+import { windowsBuildPaths } from './windows-build-paths.js';
 import { assertSystem32Only } from './pe-load-flags.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -194,7 +195,8 @@ function buildTauriInstaller() {
   }
 
   step('Stage 3: building Tauri installer...');
-  runWithRetry('npx tauri build', { cwd: INSTALLER });
+  const paths = process.platform === 'win32' ? windowsBuildPaths(ROOT) : null;
+  runWithRetry('npx tauri build', { cwd: INSTALLER, env: paths?.env || process.env });
 
   // Copy the release binary to dist/
   const targetDir = path.join(INSTALLER, 'src-tauri', 'target', 'release');
@@ -214,7 +216,9 @@ function buildTauriInstaller() {
   // (installer/src-tauri/build.rs puts the setting in). Check the finished
   // file itself: one that lost the setting never reaches dist/.
   if (process.platform === 'win32') {
-    assertSystem32Only(fs.readFileSync(tauriExe), path.basename(tauriExe));
+    const bytes = fs.readFileSync(tauriExe);
+    assertSystem32Only(bytes, path.basename(tauriExe));
+    paths.check(bytes);
   }
 
   fs.copyFileSync(tauriExe, setupOut);
