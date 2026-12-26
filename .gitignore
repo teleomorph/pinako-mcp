@@ -8,9 +8,6 @@ installer/node_modules/
 # Tauri build artifacts
 installer/src-tauri/target/
 
-# Transient build files
-setup/_service-embedded.js
-
 # OS
 .DS_Store
 Thumbs.db

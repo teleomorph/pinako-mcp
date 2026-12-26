@@ -3,9 +3,9 @@
  * setup/build.js
  *
  * Multi-stage build:
- *   1. esbuild  — bundles host.js + all dependencies into a single CJS file.
+ *   1. esbuild  — bundles the service, with setup enabled only on Linux.
  *   2. pkg      — wraps the CJS bundle + Node.js runtime into a self-contained binary.
- *   2b. CLI     — builds the CLI installer (setup/main.js) with embedded service binary.
+ *   2b. CLI     — writes a Linux shell header and the gzipped service.
  *   3. Tauri    — compiles installer/src-tauri into the GUI installer.
  *                 The service binary is embedded via include_bytes! in Rust,
  *                 so it must exist in dist/ before this stage runs.
@@ -50,6 +50,7 @@ import { fileURLToPath } from 'node:url';
 import { PRODUCTION_TRUST, readTestTrust } from '../update/trust.js';
 import { findSigningTools, signAndCheck } from './sign-windows.js';
 import { serviceNames, cliNames, selectTargets, runBuildTargets, obsoleteInstallers, installerUploads } from './build-targets.js';
+import { writeLinuxInstaller } from './linux-installer.js';
 import { invalidatePayload, makePayload } from './installer-payload.js';
 import { assertSystem32Only } from './pe-load-flags.js';
 
@@ -121,16 +122,14 @@ function fileSizeMb(p) {
 
 // ─── Stage 1: esbuild ─────────────────────────────────────────────────────────
 
-function esbuildBundle(entryPoint, outFile) {
-  run(
-    `npx esbuild "${entryPoint}"` +
-    ` --bundle` +
-    ` --platform=node` +
-    ` --format=cjs` +
-    ` --tree-shaking=true` +
-    ` --minify` +
-    ` --outfile="${outFile}"`
-  );
+async function serviceBundle(file, linuxSetup) {
+  const esbuild = await import('esbuild');
+  await esbuild.build({
+    entryPoints: [path.join(ROOT, 'service-entry.cjs')],
+    bundle: true, platform: 'node', format: 'cjs', treeShaking: true, minify: true,
+    outfile: file,
+    define: { __PINAKO_LINUX_SETUP__: String(linuxSetup) },
+  });
 }
 
 // The service bundle of a TEST BUILD: the same bundle, with the test trust
@@ -148,7 +147,7 @@ async function esbuildTestBundle(entryPoint, outFile) {
     entryPoints: [path.join(ROOT, entryPoint)],
     bundle: true, platform: 'node', format: 'cjs', treeShaking: true, minify: true,
     outfile: outFile,
-    define: { __PINAKO_TEST_TRUST__: JSON.stringify(trust) },
+    define: { __PINAKO_TEST_TRUST__: JSON.stringify(trust), __PINAKO_LINUX_SETUP__: 'false' },
     plugins: testVersion ? [{
       name: 'test-version',
       setup(b) {
@@ -261,27 +260,25 @@ async function build() {
   };
   const isWinTarget = (target) => target.includes('-win-');
 
-  // ── Stage 1: bundle host.js with esbuild ──────────────────────────────────
   step('Stage 1: bundling with esbuild...');
-
-  const serviceBundle = path.join(STAGED, 'host.cjs');
+  const hostBundle = path.join(STAGED, 'host.cjs');
+  const linuxBundle = path.join(STAGED, 'linux.cjs');
+  const withSetup = target => !testTrustFile && target.startsWith('node24-linux-');
   if (testTrustFile) {
-    console.log(`\n  \x1b[41m\x1b[37m TEST BUILD \x1b[0m  trust: ${testTrustFile}${testVersion ? `, version ${testVersion}` : ''}. Output: dist-test/. Never publish it.\n`);
-    await esbuildTestBundle('host.js', serviceBundle);
+    console.log('  TEST BUILD in dist-test/. Never publish it.');
+    await esbuildTestBundle('service-entry.cjs', hostBundle);
   } else {
-    esbuildBundle('host.js', serviceBundle);
+    if (TARGETS.some(t => !withSetup(t))) await serviceBundle(hostBundle, false);
+    if (TARGETS.some(withSetup)) await serviceBundle(linuxBundle, true);
   }
-  console.log(`  \x1b[32m✓\x1b[0m  host.js → _staged/host.cjs`);
 
   // ── Stage 2: wrap with pkg (once per target) ──────────────────────────────
   async function packageService(target) {
     step(`Stage 2: packaging service for ${target}...`);
     const name = serviceNames[target];
     const out  = path.join(DIST, name);
-    pkgWrap(serviceBundle, target, out);
-    // Signed HERE, before anything reads it: the CLI installer (stage 2b) and
-    // the GUI installer (stage 3) embed this file, and the release list
-    // (setup/update-release.js sign) takes its size and SHA-256 from it.
+    pkgWrap(withSetup(target) ? linuxBundle : hostBundle, target, out);
+    // The GUI and the update list both use this finished, checked file.
     if (isWinTarget(target)) await signWindowsFile(out);
     made.push(name);
     console.log(`  \x1b[32m✓\x1b[0m  ${path.relative(ROOT, out)}  (${fileSizeMb(out)} MB)`);
@@ -289,18 +286,10 @@ async function build() {
 
   async function packageCli(target) {
     step('Stage 2b: building CLI installer for ' + target + '...');
-    const binary = fs.readFileSync(path.join(DIST, serviceNames[target]));
-    const generated = path.join(__dirname, '_service-embedded.js');
-    const cliBundle = path.join(STAGED, 'cli-installer.cjs');
-    const cliOut = path.join(DIST, cliNames[target]);
-    try {
-      fs.writeFileSync(generated, "export const serviceExeBase64 = '" + binary.toString('base64') + "';\n");
-      esbuildBundle('setup/main.js', cliBundle);
-      pkgWrap(cliBundle, target, cliOut);
-      made.push(cliNames[target]);
-    } finally {
-      fs.rmSync(generated, { force: true });
-    }
+    const out = path.join(DIST, cliNames[target]);
+    writeLinuxInstaller(path.join(DIST, serviceNames[target]), out);
+    made.push(cliNames[target]);
+    console.log('  ' + cliNames[target] + ' (' + fileSizeMb(out) + ' MB)');
   }
 
   async function packageGui(target) {

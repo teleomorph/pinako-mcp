@@ -2,8 +2,7 @@
 /**
  * setup/main.js — Pinako AI Bridge installer entry point
  *
- * Bundled into pinako-ai-bridge-setup.exe via pkg.
- * Runs in a console window. Non-technical users double-click and follow prompts.
+ * Invoked only by the private copy of the packaged Linux service.
  *
  * Flow:
  *   1. Banner
@@ -23,9 +22,6 @@ import { configureClients, refreshClients } from './configure.js';
 import { PINAKO_DIR, SERVICE_PATH, PLATFORM } from './paths.js';
 import { replaceBinary, stopProcesses, deleteOldCopies, hasProgram } from './replace-binary.js';
 import { readOrCreateToken, rotateToken, buildMcpUrl, TOKEN_PATH } from './token.js';
-// serviceExeBase64 is injected at build time by setup/build.js
-// (generates setup/_service-embedded.js before running esbuild)
-import { serviceExeBase64 } from './_service-embedded.js';
 
 // Windows looks for a bare program name ("cmd", "reg", "clip", "claude") in the
 // CURRENT folder before anywhere else, and so does cmd for what it is asked to
@@ -57,7 +53,7 @@ function yellow(s) { return `${c.yellow}${s}${c.reset}`; }
 function cyan(s)   { return `${c.cyan}${s}${c.reset}`; }
 
 // ─── Readline helpers ─────────────────────────────────────────────────────────
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+let rl;
 
 function ask(question) {
   return new Promise(resolve => rl.question(question, resolve));
@@ -128,7 +124,8 @@ async function main() {
     process.stdout.write('  Installing Pinako MCP service...  ');
     try {
       fs.mkdirSync(PINAKO_DIR, { recursive: true });
-      replaceBinary(SERVICE_PATH, Buffer.from(serviceExeBase64, 'base64'));
+      // Use the executing inode even if the temporary name changes.
+      replaceBinary(SERVICE_PATH, fs.readFileSync('/proc/self/exe'));
       serviceError = null;
       process.exitCode = 0;
       console.log(ok);
@@ -440,10 +437,12 @@ async function rotateTokenCommand() {
   process.exit(0);
 }
 
-const _cmd = process.argv.slice(2).find(a => !a.startsWith('-'));
-const _entry = _cmd === 'rotate-token' ? rotateTokenCommand : main;
-
-_entry().catch(e => {
-  console.error(`\n  ${c.red}Fatal error: ${e.message}${c.reset}\n`);
-  process.exit(1);
-});
+export function runSetup() {
+  rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const command = process.argv.slice(3).find(a => !a.startsWith('-'));
+  const entry = command === 'rotate-token' ? rotateTokenCommand : main;
+  entry().catch(e => {
+    console.error(`\n  ${c.red}Fatal error: ${e.message}${c.reset}\n`);
+    process.exit(1);
+  });
+}
