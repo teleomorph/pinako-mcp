@@ -1,5 +1,7 @@
 ## What's new
 
-- **Closes properly with your browser.** Fixed an issue that could leave the AI Bridge running after a browser closed and cause it to report outdated tab information.
+The Windows and Linux installers are smaller. The Windows download is about 31 MiB, and each Linux download is about 27 MiB.
 
-If you have version 1.4.0 with automatic updates on, the Bridge updates itself. Otherwise, download the file for your computer below and run it. Pinako reconnects by itself in about a minute.
+If you already use Bridge 1.4.0 or 1.4.1 with automatic updates on, you’ll get this version without reinstalling. Your app connections and update setting stay the same.
+
+For a new installation, choose your platform on the [Pinako downloads page](https://pinako.pro/downloads/). The files named `pinako-mcp-service-*` are for automatic updates.
